@@ -13,6 +13,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/btcsuite/btcd/btcutil/gcs"
 )
 
 type Block struct {
@@ -88,6 +90,64 @@ type BasicElements struct {
 	Elements    [][]byte
 	InputCount  int
 	OutputCount int
+}
+
+func basicFilterKey(blockHash string) ([gcs.KeySize]byte, error) {
+	var key [gcs.KeySize]byte
+	hash, err := hex.DecodeString(blockHash)
+	if err != nil {
+		return key, fmt.Errorf("decode block hash: %w", err)
+	}
+	if len(hash) != 32 {
+		return key, fmt.Errorf("block hash must contain 32 bytes, got %d", len(hash))
+	}
+	// RPC displays the hash in reverse order relative to Core's internal bytes.
+	for i, j := 0, len(hash)-1; i < j; i, j = i+1, j-1 {
+		hash[i], hash[j] = hash[j], hash[i]
+	}
+	copy(key[:], hash[:gcs.KeySize])
+	return key, nil
+}
+
+func buildBasicFilter(block ExtractedBlock) ([]byte, error) {
+	elements, err := collectBlockBasicElements(block)
+	if err != nil {
+		return nil, fmt.Errorf("collect Basic elements: %w", err)
+	}
+	key, err := basicFilterKey(block.Hash)
+	if err != nil {
+		return nil, err
+	}
+	filter, err := gcs.BuildGCSFilter(19, 784931, key, elements.Elements)
+	if err != nil {
+		return nil, fmt.Errorf("build Basic GCS: %w", err)
+	}
+	serialized, err := filter.NBytes()
+	if err != nil {
+		return nil, fmt.Errorf("serialize Basic GCS: %w", err)
+	}
+	return serialized, nil
+}
+
+func getBasicFilter(client *http.Client, username, password, blockHash string) ([]byte, error) {
+	result, err := callRPC(client, username, password, "getblockfilter", []any{blockHash, "basic"})
+	if err != nil {
+		return nil, err
+	}
+	var response struct {
+		Filter string `json:"filter"`
+	}
+	if err := json.Unmarshal(result, &response); err != nil {
+		return nil, fmt.Errorf("decode reference filter response: %w", err)
+	}
+	if response.Filter == "" {
+		return nil, fmt.Errorf("reference filter is missing or empty")
+	}
+	filter, err := hex.DecodeString(response.Filter)
+	if err != nil {
+		return nil, fmt.Errorf("decode reference filter hex: %w", err)
+	}
+	return filter, nil
 }
 
 func collectBlockBasicElements(block ExtractedBlock) (BasicElements, error) {
@@ -364,14 +424,42 @@ func main() {
 		}
 	}
 	groups := groupBlocks(blocks, *groupSize)
+	verificationFailed := false
 	for index, group := range groups {
 		elements, err := collectGroupBasicElements(group)
 		if err != nil {
+			if *groupSize == 1 {
+				log.Fatalf("block %d: CONSTRUCTION FAILURE: %v", group.StartHeight, err)
+			}
 			log.Fatalf("collect group %d: %v", index, err)
 		}
 		fmt.Printf("Group %d: blocks %d-%d\n", index, group.StartHeight, group.EndHeight)
 		fmt.Printf("  input elements: %d (eligible occurrences)\n", elements.InputCount)
 		fmt.Printf("  output elements: %d (eligible occurrences)\n", elements.OutputCount)
 		fmt.Printf("  total elements: %d (unique scripts)\n", len(elements.Elements))
+		if *groupSize > 1 {
+			fmt.Println("Grouped GCS construction is not yet defined; no grouped filter constructed.")
+			continue
+		}
+		block := group.Blocks[0]
+		filter, err := buildBasicFilter(block)
+		if err != nil {
+			log.Fatalf("block %d: CONSTRUCTION FAILURE: %v", block.Height, err)
+		}
+		reference, err := getBasicFilter(&client, username, password, block.Hash)
+		if err != nil {
+			fmt.Printf("block %d: REFERENCE UNAVAILABLE: %v\n", block.Height, err)
+			verificationFailed = true
+			continue
+		}
+		if !bytes.Equal(filter, reference) {
+			fmt.Printf("block %d: MISMATCH (ours: %x, Core: %x)\n", block.Height, filter, reference)
+			verificationFailed = true
+			continue
+		}
+		fmt.Printf("block %d: MATCH\n", block.Height)
+	}
+	if verificationFailed {
+		log.Fatal("reference verification failed: one or more references unavailable or mismatched")
 	}
 }

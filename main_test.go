@@ -1,12 +1,89 @@
 package main
 
 import (
+	"bytes"
 	"encoding/hex"
 	"errors"
 	"reflect"
 	"strings"
 	"testing"
 )
+
+func TestBasicFilterKey(t *testing.T) {
+	key, err := basicFilterKey("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := hex.EncodeToString(key[:]); got != "1f1e1d1c1b1a19181716151413121110" {
+		t.Fatalf("wrong key byte order: %s", got)
+	}
+	for _, hash := range []string{"zz" + strings.Repeat("00", 31), "0", "", strings.Repeat("00", 31), strings.Repeat("00", 33)} {
+		if _, err := basicFilterKey(hash); err == nil {
+			t.Errorf("accepted invalid hash %q", hash)
+		}
+	}
+}
+
+func TestBuildBasicFilterEmpty(t *testing.T) {
+	got, err := buildBasicFilter(ExtractedBlock{Hash: strings.Repeat("00", 32)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, []byte{0}) {
+		t.Fatalf("empty serialization: got %x, want 00", got)
+	}
+}
+
+func TestBuildBasicFilterOrderAndDuplicates(t *testing.T) {
+	build := func(scripts []string) []byte {
+		t.Helper()
+		var outputs []ExtractedOutput
+		for _, script := range scripts {
+			outputs = append(outputs, ExtractedOutput{ScriptPubKeyHex: script})
+		}
+		got, err := buildBasicFilter(ExtractedBlock{Hash: strings.Repeat("01", 32), Transactions: []ExtractedTransaction{{Outputs: outputs}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	want := build([]string{"51", "52", "ab"})
+	for _, scripts := range [][]string{{"ab", "51", "52"}, {"52", "51", "AB", "51", "ab"}} {
+		if got := build(scripts); !bytes.Equal(got, want) {
+			t.Fatalf("order/duplicates changed filter: got %x, want %x", got, want)
+		}
+	}
+}
+
+func TestBuildBasicFilterBIP158GenesisVector(t *testing.T) {
+	// Published testnet genesis fixture: bip-0158/testnet-19.json.
+	block := ExtractedBlock{
+		Hash: "000000000933ea01ad0ee984209779baaec3ced90fa3f408719526f8d77f4943",
+		Transactions: []ExtractedTransaction{{
+			Inputs:  []ExtractedInput{{Coinbase: true}},
+			Outputs: []ExtractedOutput{{ScriptPubKeyHex: "4104678afdb0fe5548271967f1a67130b7105cd6a828e03909a67962e0ea1f61deb649f6bc3f4cef38c4f35504e51ec112de5c384df7ba0b8d578a4c702b6bf11d5fac"}},
+		}},
+	}
+	got, err := buildBasicFilter(block)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hex.EncodeToString(got) != "019dfca8" {
+		t.Fatalf("got %x, want 019dfca8", got)
+	}
+}
+
+func TestBuildBasicFilterErrors(t *testing.T) {
+	for _, block := range []ExtractedBlock{
+		{Hash: "zz"},
+		{Hash: strings.Repeat("00", 32), Transactions: []ExtractedTransaction{{Inputs: []ExtractedInput{{}}}}},
+		{Hash: strings.Repeat("00", 32), Transactions: []ExtractedTransaction{{Outputs: []ExtractedOutput{{ScriptPubKeyHex: "zz"}}}}},
+	} {
+		if got, err := buildBasicFilter(block); err == nil || got != nil {
+			t.Fatalf("expected construction error and no filter, got %x, %v", got, err)
+		}
+	}
+}
 
 func TestCollectBlockBasicElements(t *testing.T) {
 	input := func(script string) ExtractedInput {
