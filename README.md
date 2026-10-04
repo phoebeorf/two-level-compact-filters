@@ -1,131 +1,132 @@
-# Bitcoin Filter Thesis
+# Two-Level Compact Filters for Bitcoin Light Clients
 
-A university thesis project investigating grouped and hierarchical Bitcoin block filters, implemented incrementally in Go.
+**Phoebe Orfanaku**
 
-## Motivation and Research Question
+Department of Informatics and Telecommunications, UoA
 
-Lightweight clients use compact block filters to identify potentially relevant blocks without downloading every full block. Standard Neutrino-style filtering operates per block.
+## Overview
 
-Can grouping N consecutive blocks and introducing higher-level filters reduce bandwidth or computation compared with per-block filtering? The evaluation must also consider false positives, storage, and privacy. Improvements are a hypothesis, not an established result.
+This repository contains the Go prototype for my academic thesis on Bitcoin
+light clients and compact block filtering.
 
-## Current Status
+**Research question:** Can grouping N consecutive Bitcoin blocks under compact
+filters reduce light-client communication and computation costs compared with
+standard per-block BIP158 Basic filtering?
 
-Milestones 1 and 2 are complete, and configurable inclusive range extraction for Milestone 3 has been verified for heights 170 through 175. For each height, the program uses cookie-authenticated RPC to call getblockhash(height), then getblock(hash, 3). It converts the RPC response into a separate thesis extraction model and writes indented JSON to `data/extracted/block-<height>.json`. Each block keeps its own height, hash, transactions, inputs, and outputs. Scripts are currently retained as hex strings.
+The intended two-level design uses a group filter to decide whether lower-level
+per-block filters need examination. The current prototype implements extraction,
+grouped-filter construction, and querying; two-level retrieval remains planned.
+Cost reductions and privacy improvements are hypotheses, not established results.
 
-Coinbase inputs have null `previous_txid`, `previous_vout`, and `prevout`. Normal inputs preserve their outpoint; unavailable prevout data is represented as null rather than an invented empty script. Milestone 4 adds in-memory grouping of consecutive extracted blocks with configurable maximum group size N. Milestone 5A collects deduplicated raw script elements using BIP158 Basic-filter selection rules. Milestone 5B constructs standard per-block Basic GCS filters for group-size=1 and verifies their bytes against Bitcoin Core. Milestone 5C constructs experimental grouped GCS filters for requested N>1 using a frozen public v1 key derivation. Milestone 6 supports individual raw-script queries against both constructions. Performance experiments remain planned. No experimental results exist yet.
+## Development Approach
 
-## Prerequisites and Running
+To make the problem manageable, I broke it down into nine milestones and worked through them incrementally. My goal was to validate each layer before moving to the next one, especially where Bitcoin-specific behavior or BIP158 compatibility could easily be implemented incorrectly.
 
-The module declares Go 1.27.1. The development environment is WSL Ubuntu with VS Code. Basic GCS construction uses github.com/btcsuite/btcd/btcutil/gcs from the pinned btcutil v1.1.6 module; go.mod and go.sum record the dependency versions and checksums.
+The milestones were:
 
-The current program requires a local mainnet Bitcoin Core RPC server at http://127.0.0.1:8332/ and a readable authentication cookie at $HOME/.bitcoin/.cookie. Custom paths and endpoints are not configurable yet. Core must retain each requested block; input prevout information also depends on undo-data availability.
+1. Project and Bitcoin Core setup
+2. Single-block data extraction
+3. Multiple-block range extraction
+4. Configurable grouping by N
+5. BIP158 element and GCS construction
+6. Single and multiple filter queries
+7. Verified N=1 baseline against Bitcoin Core
+8. Experimental N>1 grouped-filter prototype
+9. Large-scale evaluation and cost comparison
+
+This incremental approach allowed me to separate data extraction, protocol correctness, experimental design, and evaluation, instead of implementing the whole system at once.
+
+## Tech Stack
+
+- **Go 1.27.1**, implementation language
+- **Bitcoin Core 31.1.0**, blockchain data and reference filters
+- **JSON-RPC**, communication with Bitcoin Core
+- **btcsuite/gcs**, GCS construction and querying
+- **BIP157 / BIP158**, compact-filter protocol references
+
+## Architecture
+
+Bitcoin Core RPC -> extracted blocks -> consecutive groups -> GCS filters -> queries.
+
+RPC decoding and thesis extraction models are separate; block boundaries and input/output provenance are preserved. Standard N=1 filters use BIP158 block keys and P=19/M=784931. N>1 filters encode the unique script union with our experimental v1 key derived from a domain tag, metadata, and ordered block hashes, not by combining existing filter bytes.
+
+N is a maximum size. Partial groups remain experimental for requested N>1, even with one block. The key supports reproducibility, not authentication. Construction uses btcutil/gcs v1.1.6; queries reuse constructed filters with the same key and parameters.
+
+## Project Structure
+
+```text
+.
+├── main.go       # Extraction, grouping, filters, querying
+├── main_test.go  # Unit and compatibility tests
+├── go.mod
+├── go.sum
+├── .gitignore
+└── README.md
+```
+
+## Design Decisions
+
+- `scriptPubKey` is the internal filter representation.
+- Inputs use previous-output `scriptPubKey` values.
+- Coinbase inputs add no previous-output element.
+- Empty scripts are excluded.
+- Output `OP_RETURN` scripts are excluded.
+- Raw scripts are deduplicated before GCS construction.
+- Missing required prevouts cause explicit failures.
+- `N=1` preserves standard BIP158 behavior.
+- `N>1` uses our experimental grouped-filter definition.
+- Group keys depend on ordered block membership.
+- Group keys are deterministic and public.
+- `P` and `M` remain independent parameters.
+- MATCH means possibly present, not proof.
+
+## Usage
+
+Prerequisites: Go matching the module's declared 1.27.1 version and local mainnet Bitcoin Core RPC at http://127.0.0.1:8332/. Authentication uses $HOME/.bitcoin/.cookie without hard-coded credentials. Core must retain the requested blocks and required prevout data; N=1 verification also requires an available Basic filter index.
 
 Run from the repository root:
 
 ```bash
+go run . -start 170 -end 175 -group-size 1
 go run . -start 170 -end 175 -group-size 3
+go run . -start 170 -end 175 -group-size 3 -query 51 -query 52
 ```
 
-Both endpoints are inclusive. The start and end flags each default to 170; to select another range, supply both. A single-block range such as `-start 170 -end 170` is supported. The group-size flag defaults to 1 and must be positive. The program validates start >= 0, end >= start, and group-size > 0 before reading credentials or making RPC requests, and rejects unexpected positional arguments.
+Start/end are inclusive and each defaults to 170. Group-size defaults to 1 and must be positive. Repeat -query for multiple script-hex values; these example scripts are not guaranteed members. Empty, malformed, and odd-length hex is rejected before RPC access. Printed hex is lowercase and query order is preserved. Queries never affect construction.
 
-After each successful write and close, progress is printed as `Extracted block 170 -> data/extracted/block-170.json`. The program creates missing output directories and replaces existing files for the requested heights. Paths are relative to the working directory. The cookie is read once per run and the HTTP client is reused; processing is sequential.
+**MATCH means possibly present, not proof of transaction membership.**
+**NO MATCH means absent from this filter's eligible element set**, assuming complete, correct construction and the same key and parameters.
 
-After the entire range is extracted successfully, groups are formed in extraction order, anchored at the requested start height. For the example above, the summaries are:
-
-```text
-Group 0: blocks 170-172
-  input elements: 1 (eligible occurrences)
-  output elements: 5 (eligible occurrences)
-  unique elements: 5
-  serialized filter bytes: 14
-  construction: experimental grouped GCS v1
-Group 1: blocks 173-175
-  input elements: 0 (eligible occurrences)
-  output elements: 3 (eligible occurrences)
-  unique elements: 3
-  serialized filter bytes: 9
-  construction: experimental grouped GCS v1
-```
-
-N is a maximum, so a smaller final group is allowed. For heights 170-175, N=4 produces groups 170-173 and 174-175. N=1 constructs standard per-block Basic filters. N>1 encodes the experimental deduplicated union across blocks, not a BIP158-standard group filter. Neither case measures a complete Neutrino baseline yet.
-
-All successfully exported blocks are retained in memory for grouping, so memory use grows with the requested range. Groups preserve whole blocks and their input/output separation. No group JSON files are written; the existing per-block files remain the persisted dataset, and data/ remains ignored by Git.
-
-Retrieval, decoding, and write errors stop the run with the affected height and a nonzero exit status. Earlier successful files remain. If Core is still syncing or a requested block has been pruned, it must become available before extraction can succeed; the program does not skip unavailable blocks or retry requests. Missing prevout information remains an explicit null in the JSON model, rather than a whole-block retrieval failure.
-
-## Basic-Filter Element Preparation
-
-The collectors operate only on ExtractedBlock and BlockGroup. Stored script hex is decoded into raw bytes. Nonempty previous-output scripts from non-coinbase inputs are included, as are nonempty output scripts unless their first byte is OP_RETURN (0x6a). Coinbase outputs are still considered. Script type strings do not determine inclusion; a later 0x6a byte does not exclude an output, and an input-derived script beginning with 0x6a is not excluded.
-
-Malformed hex and missing required non-coinbase prevouts cause contextual errors rather than a partial element collection. Extraction JSON may preserve prevout as null, but collection cannot claim completeness when that data is unavailable. Empty scripts are skipped, matching Bitcoin Core's reference behavior. See [BIP158](https://github.com/bitcoin/bips/blob/master/bip-0158.mediawiki#contents) and [Core's element collector](https://github.com/bitcoin/bitcoin/blob/v31.0/src/blockfilter.cpp#L174).
-
-Input and output counts are eligible occurrences before deduplication; total elements is the number of unique raw scripts in the combined set. Duplicates are removed within each block and across a group, including between inputs and outputs. For block 170, the verified counts are one input occurrence, three output occurrences, and three unique scripts. All six extracted JSON files remain byte-for-byte unchanged by this step.
-
-Run `go test ./...` for tests covering selection, byte decoding, errors, deduplication, counts, group unions, per-block GCS compatibility, and experimental group-key/construction behavior.
-
-## Per-Block Basic GCS Verification
-
-Run `go run . -start 170 -end 175 -group-size 1` to construct and verify per-block filters. Construction uses P=19 and M=784931. The 32-byte RPC block hash is hex-decoded, reversed into Bitcoin Core internal byte order, and its first 16 bytes are used as the key. btcsuite handles SipHash-2-4, multiply-high range mapping, sorting, and Golomb-Rice encoding. NBytes() supplies the CompactSize unique-element count followed by the compressed bitstream; Bytes() omits the count and NPBytes() adds an unwanted P byte.
-
-The existing cookie-authenticated RPC helper calls getblockfilter(hash, "basic"). Its filter hex is decoded and compared directly to our serialized bytes, not to the filter header. The Basic filter index must be enabled and have indexed the requested block. Against Bitcoin Core 31.1.0, each mainnet block from 170 through 175 reported MATCH. The published testnet genesis BIP158 vector also passed with exact hex 019dfca8; the empty filter test produces 00.
-
-Key, collection, or encoding errors are CONSTRUCTION FAILURE. Reference RPC/decoding failures are REFERENCE UNAVAILABLE, never MATCH. Unavailable references or mismatches make verification exit unsuccessfully after reporting reference results. Existing extraction files remain byte-for-byte unchanged and no filter files are written.
-
-## Experimental Grouped GCS v1
-
-For requested group-size>1, each group is encoded once from collectGroupBasicElements's unique raw scripts, initially with P=19 and M=784931. These named defaults are passed as helper parameters, allowing later configuration without changing the key derivation. btcsuite BuildGCSFilter and NBytes() are reused; existing per-block filter bytes are not combined. Core comparisons are skipped because this is our experimental definition, not BIP158 or Neutrino.
-
-The frozen key definition is:
-
-```text
-tag = ASCII("bitcoin-filter-thesis/group-gcs/mainnet/v1") || 0x00
-metadata = LE64(maxGroupSize) || LE64(startHeight)
-        || LE64(endHeight) || LE64(actualBlockCount)
-members = full 32-byte internal/wire-order hashes, in height order
-digest = SHA256(tag || metadata || members)
-groupKey = digest[0:16]
-```
-
-RPC hashes are decoded and all 32 bytes reversed before inclusion. The SHA256 digest is not reversed. P and M are deliberately absent from the key. The derivation validates nonempty groups, maximum size>1, nonnegative consistent bounds, consecutive ascending member heights, inclusive count, maximum count, and valid 32-byte hash hex. It does not verify header linkage or consensus validity.
-
-The public deterministic key allows independent reproduction from headers plus agreed group metadata, but does not authenticate the filter or prove script completeness. Any requested N>1 uses this derivation even for a one-block final group. Partial groups include only actual members, with no padding.
-
-Verified runs: heights 170-175 with N=3 produced filters of 14 and 9 bytes; N=4 produced 17 and 7 bytes. Heights 170-173 with N=3 produced a 14-byte group and a 4-byte experimental one-block final group. These are serialized byte lengths, not performance experiments. The N=1 six-block comparison still reports six MATCH results, and all extraction JSON checksums remain unchanged. No filter files, Bloom filters, concurrency, or performance measurements were added.
-
-## Script Queries
-
-Supply optional repeatable `-query <script-hex>` flags. Hex is decoded into raw script bytes before RPC access; empty, malformed, and odd-length values are rejected. Printed hex is lowercase, and supplied order and duplicates are preserved. Addresses are not accepted.
-
-This actual block-170 output script was verified as a positive fixture:
+## Verification
 
 ```bash
-member=4104ae1a62fe09c5f51b13905f07f06b99a2f7159b2225f374cd378d71302fa28414e7aab37397f554a7df5f142c21c1b7303b8a0626f1baded5c72a704f7e6cd84cac
-go run . -start 170 -end 170 -group-size 1 -query "$member"
-go run . -start 170 -end 175 -group-size 3 -query "$member" -query 51
+go test ./...
+go run . -start 170 -end 175 -group-size 1
 ```
 
-The member returned `MATCH (possibly present)` for block 170 and the experimental group 170-172. The fixed nonmember `51` returned `NO MATCH (absent from filter element set)` for every block 170-175, both N=3 groups, and the one-block final experimental group in range 170-173. These are verified fixtures for these filters, not a guarantee against false positives elsewhere.
+N=1 filters were verified byte-for-byte against Bitcoin Core 31.1.0 for mainnet blocks 170 through 175, comparing serialized filter bytes rather than headers. The published BIP158 vector expecting 019dfca8 also passes.
 
-Each queried group is reconstructed once from its existing NBytes() serialization using gcs.FromNBytes, then reused for individual Filter.Match calls. Queries never affect construction. Requested N=1 uses basicFilterKey and retains Core comparisons; requested N>1 uses experimentalGroupKey even for one-block partial groups, without Core comparison. MatchAny is not used.
+Tests cover element selection, deduplication, key byte order, experimental key validation, deterministic construction, and queries. Query verification covers known included scripts, known nonmembers, multiple queries, N=1, N>1, and partial groups. No standard Core comparison exists for our experimental N>1 filters.
 
-A query MATCH is never proof of transaction membership: an absent script can map to a stored value and produce a false positive. NO MATCH excludes the queried script from this filter's eligible element set, assuming complete, correct construction and the same key/P/M. It does not rule out excluded scripts or assert blockchain-wide absence. No match-triggered block retrieval, membership classification, false-positive measurements, or mini-Neutrino client is implemented. Existing extraction RPC remains unchanged.
+These are correctness checks, not measured evidence of lower light-client costs.
 
-## Architecture and Project Structure
+## Current Status
 
-Currently, all application logic lives in main.go, including separate RPC-decoding and extracted-data structs, reusable RPC/block-retrieval/writing helpers, and the range loop. go.mod defines the module github.com/phoebeorf/bitcoin-filter-thesis; AGENTS.md records development requirements; .gitignore excludes selected local files and artifacts. README.md and docs/implementation-notes.md provide project and development documentation. Generated datasets live under data/, which remains ignored by Git.
+Extraction, per-block JSON export, grouping, standard/experimental GCS construction, and single/multiple raw-script queries are implemented. Generated JSON is stored under data/extracted/ and ignored by Git; filters remain in memory.
 
-The planned pipeline is: Bitcoin Core RPC -> block extraction -> script elements identified by block and input/output origin -> configurable grouping -> filter construction/querying -> measurements and cost analysis. scriptPubKey bytes, rather than address strings, will be the fundamental representation. Additional packages will be introduced only as needed.
+Limitations include fixed local mainnet RPC/cookie paths, fixed CLI filter parameters, full-range memory retention, reliance on Core's retained block/undo data, and no missing-prevout fallback or automatic reorg handling.
 
-## Milestones
+No mini-Neutrino, hierarchical retrieval, match-triggered block downloading, or performance evaluation is implemented. No 3-6-month experiment is complete; cost reductions and privacy improvements remain unproven.
 
-1. Workspace: completed; compile and run a minimal Go application.
-2. One-block extraction: completed; block 170 retrieval, input/output extraction, and the separate JSON model are verified.
-3. Multiple-block extraction: implemented and verified for the inclusive range 170-175 and the single-height range 170-170; each block is exported separately. Negative starts and reversed ranges are rejected.
-4. Block grouping: implemented and verified for N=1, 3, 4, and 10 over heights 170-175 and for a single block with N=3. Zero and negative group sizes are rejected; block boundaries are preserved.
-5. Filter construction: Milestones 5A, 5B, and 5C are implemented and tested. N=1 blocks 170-175 match Core byte for byte; N>1 uses our experimental grouped GCS v1 definition, with no standard Core reference.
-6. Filter querying: implemented and tested for single and multiple raw scripts in both modes, including experimental partial groups. Actual membership verification and cost measurements remain planned.
-7. Neutrino baseline: planned; measure per-block behavior with N = 1.
-8. Grouped/hierarchical filtering: planned; document the protocol and evaluate its trade-offs.
-9. Experimental evaluation: planned; target approximately 3-6 months of real blocks and export reproducible measurements.
+## Next Steps
 
-Measurements will cover filter bytes, query time, false positives, block downloads, and total bandwidth. The experimental dataset and historical-data availability still need verification.
+1. Establish a measured N=1 baseline and a reproducible cost model.
+2. Implement two-level filtering and define lower-level retrieval behavior.
+3. Verify dataset availability and evaluate approximately 3-6 months of blocks.
+4. Compare bandwidth, query costs, false positives, storage, and privacy trade-offs.
+
+## AI-Assisted Development
+
+AI coding tools were used as a coding assistant, in the same spirit as autocomplete, boilerplate assistance, documentation lookup, debugging, and code review.
+
+However, I designed the architecture and wrote and understand the core implementation: the Bitcoin Core data model, input/output extraction, BIP158 element rules, verified N=1 baseline, experimental grouped-filter design, deterministic group-key derivation, and query behavior. The research decisions are also my own.

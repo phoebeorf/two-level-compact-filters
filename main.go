@@ -20,7 +20,7 @@ import (
 )
 
 const (
-	// Basic Rice bits and inverse false-positive target.
+	// BIP158 Rice bits and inverse false-positive target.
 	bip158P = 19
 	bip158M = 784931
 	// Our experimental namespace; not BIP158 or Neutrino.
@@ -385,6 +385,7 @@ func extractBlock(block Block) ExtractedBlock {
 				extractedInput.PreviousTXID = &input.TXID
 				extractedInput.PreviousVout = &input.Vout
 				if input.Prevout != nil {
+					// Copy Core's spent script; preserve missing prevouts.
 					extractedInput.Prevout = &ExtractedScript{
 						Hex:  input.Prevout.ScriptPubKey.Hex,
 						Type: input.Prevout.ScriptPubKey.Type,
@@ -509,7 +510,6 @@ func writeExtractedBlock(block ExtractedBlock) (string, error) {
 }
 
 func main() {
-	// Parse and validate experiment configuration.
 	start := flag.Int("start", 170, "First block height (inclusive)")
 	end := flag.Int("end", 170, "Last block height (inclusive)")
 	groupSize := flag.Int("group-size", 1, "Maximum number of blocks per group")
@@ -536,7 +536,6 @@ func main() {
 		log.Fatal("group-size must be > 0")
 	}
 
-	// Connect to local Core using its authentication cookie.
 	home, err := os.UserHomeDir()
 	if err != nil {
 		log.Fatal(err)
@@ -550,7 +549,6 @@ func main() {
 		log.Fatal("invalid RPC cookie: expected username:password")
 	}
 	client := http.Client{Timeout: 10 * time.Second}
-	// Extract and persist the requested blocks.
 	var blocks []ExtractedBlock
 	for height := *start; height <= *end; height++ {
 		block, err := getBlock(&client, username, password, height)
@@ -568,11 +566,9 @@ func main() {
 			break
 		}
 	}
-	// Group extracted blocks using thesis parameter N.
 	groups := groupBlocks(blocks, *groupSize)
 	verificationFailed := false
 	for index, group := range groups {
-		// Collect Basic-filter elements, preserving source counts.
 		elements, err := collectGroupBasicElements(group)
 		if err != nil {
 			if *groupSize == 1 {
@@ -583,7 +579,6 @@ func main() {
 		fmt.Printf("Group %d: blocks %d-%d\n", index, group.StartHeight, group.EndHeight)
 		fmt.Printf("  input elements: %d (eligible occurrences)\n", elements.InputCount)
 		fmt.Printf("  output elements: %d (eligible occurrences)\n", elements.OutputCount)
-		// Requested N selects standard versus experimental construction.
 		var filter []byte
 		if *groupSize > 1 {
 			// Even one-block partial groups remain experimental.

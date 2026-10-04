@@ -9,5 +9,9 @@ bin/
 # Local experiment data
 data/
 
+# Local development instructions and notes
+/AGENTS.md
+/docs/implementation-notes.md
+
 # OS/editor noise
 .DS_Store
