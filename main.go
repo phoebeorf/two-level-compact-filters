@@ -77,6 +77,30 @@ type ExtractedOutput struct {
 	ScriptType      string `json:"script_type,omitempty"`
 }
 
+type BlockGroup struct {
+	StartHeight int
+	EndHeight   int
+	Blocks      []ExtractedBlock
+}
+
+func groupBlocks(blocks []ExtractedBlock, groupSize int) []BlockGroup {
+	var groups []BlockGroup
+	for i := 0; i < len(blocks); {
+		count := len(blocks) - i
+		if count > groupSize {
+			count = groupSize
+		}
+		j := i + count
+		groups = append(groups, BlockGroup{
+			StartHeight: blocks[i].Height,
+			EndHeight:   blocks[j-1].Height,
+			Blocks:      blocks[i:j],
+		})
+		i = j
+	}
+	return groups
+}
+
 func extractBlock(block Block) ExtractedBlock {
 	extracted := ExtractedBlock{
 		Height:       block.Height,
@@ -222,6 +246,7 @@ func writeExtractedBlock(block ExtractedBlock) (string, error) {
 func main() {
 	start := flag.Int("start", 170, "First block height (inclusive)")
 	end := flag.Int("end", 170, "Last block height (inclusive)")
+	groupSize := flag.Int("group-size", 1, "Maximum number of blocks per group")
 	flag.Parse()
 	if flag.NArg() != 0 {
 		log.Fatal("unexpected positional arguments; use -start and -end")
@@ -231,6 +256,9 @@ func main() {
 	}
 	if *end < *start {
 		log.Fatal("end must be >= start")
+	}
+	if *groupSize <= 0 {
+		log.Fatal("group-size must be > 0")
 	}
 
 	home, err := os.UserHomeDir()
@@ -246,18 +274,26 @@ func main() {
 		log.Fatal("invalid RPC cookie: expected username:password")
 	}
 	client := http.Client{Timeout: 10 * time.Second}
+	var blocks []ExtractedBlock
 	for height := *start; height <= *end; height++ {
 		block, err := getBlock(&client, username, password, height)
 		if err != nil {
 			log.Fatalf("extract block %d: %v", height, err)
 		}
-		outputPath, err := writeExtractedBlock(extractBlock(block))
+		extracted := extractBlock(block)
+		outputPath, err := writeExtractedBlock(extracted)
 		if err != nil {
 			log.Fatalf("extract block %d: %v", height, err)
 		}
+		blocks = append(blocks, extracted)
 		fmt.Printf("Extracted block %d -> %s\n", height, outputPath)
 		if height == *end {
 			break
 		}
+	}
+	groups := groupBlocks(blocks, *groupSize)
+	for index, group := range groups {
+		fmt.Printf("Group %d: blocks %d-%d (%d blocks)\n",
+			index, group.StartHeight, group.EndHeight, len(group.Blocks))
 	}
 }
