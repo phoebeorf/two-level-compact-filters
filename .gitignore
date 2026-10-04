@@ -1,0 +1,13 @@
+# Local environment / secrets
+.env
+.env.*
+
+# Build artifacts
+bin/
+*.exe
+
+# Local experiment data
+data/
+
+# OS/editor noise
+.DS_Store
