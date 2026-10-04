@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/hex"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -81,6 +82,77 @@ type BlockGroup struct {
 	StartHeight int
 	EndHeight   int
 	Blocks      []ExtractedBlock
+}
+
+type BasicElements struct {
+	Elements    [][]byte
+	InputCount  int
+	OutputCount int
+}
+
+func collectBlockBasicElements(block ExtractedBlock) (BasicElements, error) {
+	var result BasicElements
+	seen := make(map[string]bool)
+	for _, tx := range block.Transactions {
+		for _, input := range tx.Inputs {
+			if input.Coinbase {
+				continue
+			}
+			if input.Prevout == nil {
+				return BasicElements{}, fmt.Errorf("block %d transaction %s input %d: missing required prevout", block.Height, tx.TXID, input.Index)
+			}
+			script, err := hex.DecodeString(input.Prevout.Hex)
+			if err != nil {
+				return BasicElements{}, fmt.Errorf("block %d transaction %s input %d: decode prevout script: %w", block.Height, tx.TXID, input.Index, err)
+			}
+			if len(script) == 0 {
+				continue
+			}
+			result.InputCount++
+			key := string(script)
+			if !seen[key] {
+				seen[key] = true
+				result.Elements = append(result.Elements, script)
+			}
+		}
+		for _, output := range tx.Outputs {
+			script, err := hex.DecodeString(output.ScriptPubKeyHex)
+			if err != nil {
+				return BasicElements{}, fmt.Errorf("block %d transaction %s output %d: decode script: %w", block.Height, tx.TXID, output.Index, err)
+			}
+			if len(script) == 0 || script[0] == 0x6a {
+				continue
+			}
+			result.OutputCount++
+			key := string(script)
+			if !seen[key] {
+				seen[key] = true
+				result.Elements = append(result.Elements, script)
+			}
+		}
+	}
+	return result, nil
+}
+
+func collectGroupBasicElements(group BlockGroup) (BasicElements, error) {
+	var result BasicElements
+	seen := make(map[string]bool)
+	for _, block := range group.Blocks {
+		blockElements, err := collectBlockBasicElements(block)
+		if err != nil {
+			return BasicElements{}, fmt.Errorf("group blocks %d-%d: %w", group.StartHeight, group.EndHeight, err)
+		}
+		result.InputCount += blockElements.InputCount
+		result.OutputCount += blockElements.OutputCount
+		for _, script := range blockElements.Elements {
+			key := string(script)
+			if !seen[key] {
+				seen[key] = true
+				result.Elements = append(result.Elements, script)
+			}
+		}
+	}
+	return result, nil
 }
 
 func groupBlocks(blocks []ExtractedBlock, groupSize int) []BlockGroup {
@@ -293,7 +365,13 @@ func main() {
 	}
 	groups := groupBlocks(blocks, *groupSize)
 	for index, group := range groups {
-		fmt.Printf("Group %d: blocks %d-%d (%d blocks)\n",
-			index, group.StartHeight, group.EndHeight, len(group.Blocks))
+		elements, err := collectGroupBasicElements(group)
+		if err != nil {
+			log.Fatalf("collect group %d: %v", index, err)
+		}
+		fmt.Printf("Group %d: blocks %d-%d\n", index, group.StartHeight, group.EndHeight)
+		fmt.Printf("  input elements: %d (eligible occurrences)\n", elements.InputCount)
+		fmt.Printf("  output elements: %d (eligible occurrences)\n", elements.OutputCount)
+		fmt.Printf("  total elements: %d (unique scripts)\n", len(elements.Elements))
 	}
 }
