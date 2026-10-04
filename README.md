@@ -12,7 +12,7 @@ Can grouping N consecutive blocks and introducing higher-level filters reduce ba
 
 Milestones 1 and 2 are complete, and configurable inclusive range extraction for Milestone 3 has been verified for heights 170 through 175. For each height, the program uses cookie-authenticated RPC to call getblockhash(height), then getblock(hash, 3). It converts the RPC response into a separate thesis extraction model and writes indented JSON to `data/extracted/block-<height>.json`. Each block keeps its own height, hash, transactions, inputs, and outputs. Scripts are currently retained as hex strings.
 
-Coinbase inputs have null `previous_txid`, `previous_vout`, and `prevout`. Normal inputs preserve their outpoint; unavailable prevout data is represented as null rather than an invented empty script. Milestone 4 adds in-memory grouping of consecutive extracted blocks with configurable maximum group size N. Milestone 5A collects deduplicated raw script elements using BIP158 Basic-filter selection rules. Milestone 5B constructs standard per-block Basic GCS filters for group-size=1 and verifies their bytes against Bitcoin Core. Milestone 5C constructs experimental grouped GCS filters for requested N>1 using a frozen public v1 key derivation. Script querying and experiments remain planned. No experimental results exist yet.
+Coinbase inputs have null `previous_txid`, `previous_vout`, and `prevout`. Normal inputs preserve their outpoint; unavailable prevout data is represented as null rather than an invented empty script. Milestone 4 adds in-memory grouping of consecutive extracted blocks with configurable maximum group size N. Milestone 5A collects deduplicated raw script elements using BIP158 Basic-filter selection rules. Milestone 5B constructs standard per-block Basic GCS filters for group-size=1 and verifies their bytes against Bitcoin Core. Milestone 5C constructs experimental grouped GCS filters for requested N>1 using a frozen public v1 key derivation. Milestone 6 supports individual raw-script queries against both constructions. Performance experiments remain planned. No experimental results exist yet.
 
 ## Prerequisites and Running
 
@@ -90,7 +90,25 @@ RPC hashes are decoded and all 32 bytes reversed before inclusion. The SHA256 di
 
 The public deterministic key allows independent reproduction from headers plus agreed group metadata, but does not authenticate the filter or prove script completeness. Any requested N>1 uses this derivation even for a one-block final group. Partial groups include only actual members, with no padding.
 
-Verified runs: heights 170-175 with N=3 produced filters of 14 and 9 bytes; N=4 produced 17 and 7 bytes. Heights 170-173 with N=3 produced a 14-byte group and a 4-byte experimental one-block final group. These are serialized byte lengths, not performance experiments. The N=1 six-block comparison still reports six MATCH results, and all extraction JSON checksums remain unchanged. No filter files, querying, Bloom filters, concurrency, or performance measurements were added.
+Verified runs: heights 170-175 with N=3 produced filters of 14 and 9 bytes; N=4 produced 17 and 7 bytes. Heights 170-173 with N=3 produced a 14-byte group and a 4-byte experimental one-block final group. These are serialized byte lengths, not performance experiments. The N=1 six-block comparison still reports six MATCH results, and all extraction JSON checksums remain unchanged. No filter files, Bloom filters, concurrency, or performance measurements were added.
+
+## Script Queries
+
+Supply optional repeatable `-query <script-hex>` flags. Hex is decoded into raw script bytes before RPC access; empty, malformed, and odd-length values are rejected. Printed hex is lowercase, and supplied order and duplicates are preserved. Addresses are not accepted.
+
+This actual block-170 output script was verified as a positive fixture:
+
+```bash
+member=4104ae1a62fe09c5f51b13905f07f06b99a2f7159b2225f374cd378d71302fa28414e7aab37397f554a7df5f142c21c1b7303b8a0626f1baded5c72a704f7e6cd84cac
+go run . -start 170 -end 170 -group-size 1 -query "$member"
+go run . -start 170 -end 175 -group-size 3 -query "$member" -query 51
+```
+
+The member returned `MATCH (possibly present)` for block 170 and the experimental group 170-172. The fixed nonmember `51` returned `NO MATCH (absent from filter element set)` for every block 170-175, both N=3 groups, and the one-block final experimental group in range 170-173. These are verified fixtures for these filters, not a guarantee against false positives elsewhere.
+
+Each queried group is reconstructed once from its existing NBytes() serialization using gcs.FromNBytes, then reused for individual Filter.Match calls. Queries never affect construction. Requested N=1 uses basicFilterKey and retains Core comparisons; requested N>1 uses experimentalGroupKey even for one-block partial groups, without Core comparison. MatchAny is not used.
+
+A query MATCH is never proof of transaction membership: an absent script can map to a stored value and produce a false positive. NO MATCH excludes the queried script from this filter's eligible element set, assuming complete, correct construction and the same key/P/M. It does not rule out excluded scripts or assert blockchain-wide absence. No match-triggered block retrieval, membership classification, false-positive measurements, or mini-Neutrino client is implemented. Existing extraction RPC remains unchanged.
 
 ## Architecture and Project Structure
 
@@ -105,7 +123,7 @@ The planned pipeline is: Bitcoin Core RPC -> block extraction -> script elements
 3. Multiple-block extraction: implemented and verified for the inclusive range 170-175 and the single-height range 170-170; each block is exported separately. Negative starts and reversed ranges are rejected.
 4. Block grouping: implemented and verified for N=1, 3, 4, and 10 over heights 170-175 and for a single block with N=3. Zero and negative group sizes are rejected; block boundaries are preserved.
 5. Filter construction: Milestones 5A, 5B, and 5C are implemented and tested. N=1 blocks 170-175 match Core byte for byte; N>1 uses our experimental grouped GCS v1 definition, with no standard Core reference.
-6. Filter querying: planned; query single or multiple wallet elements and classify matches.
+6. Filter querying: implemented and tested for single and multiple raw scripts in both modes, including experimental partial groups. Actual membership verification and cost measurements remain planned.
 7. Neutrino baseline: planned; measure per-block behavior with N = 1.
 8. Grouped/hierarchical filtering: planned; document the protocol and evaluate its trade-offs.
 9. Experimental evaluation: planned; target approximately 3-6 months of real blocks and export reproducible measurements.

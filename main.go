@@ -105,6 +105,39 @@ type BasicElements struct {
 	OutputCount int
 }
 
+func decodeQueryHex(value string) ([]byte, error) {
+	query, err := hex.DecodeString(value)
+	if err != nil {
+		return nil, fmt.Errorf("decode query hex: %w", err)
+	}
+	if len(query) == 0 {
+		return nil, fmt.Errorf("query hex must be nonempty")
+	}
+	return query, nil
+}
+
+func matchQueries(serialized []byte, key [gcs.KeySize]byte, queries [][]byte, p uint8, m uint64) ([]bool, error) {
+	for i, query := range queries {
+		if len(query) == 0 {
+			return nil, fmt.Errorf("query %d must be nonempty", i)
+		}
+	}
+	// Reconstruct once; queries never alter the constructed set.
+	filter, err := gcs.FromNBytes(p, m, serialized)
+	if err != nil {
+		return nil, fmt.Errorf("reconstruct query filter: %w", err)
+	}
+	results := make([]bool, len(queries))
+	for i, query := range queries {
+		// Positive matches are possibilities, never membership proofs.
+		results[i], err = filter.Match(key, query)
+		if err != nil {
+			return nil, fmt.Errorf("match query %d: %w", i, err)
+		}
+	}
+	return results, nil
+}
+
 func basicFilterKey(blockHash string) ([gcs.KeySize]byte, error) {
 	var key [gcs.KeySize]byte
 	hash, err := hex.DecodeString(blockHash)
@@ -480,6 +513,15 @@ func main() {
 	start := flag.Int("start", 170, "First block height (inclusive)")
 	end := flag.Int("end", 170, "Last block height (inclusive)")
 	groupSize := flag.Int("group-size", 1, "Maximum number of blocks per group")
+	var queries [][]byte
+	flag.Func("query", "Script hex to query (repeatable)", func(value string) error {
+		query, err := decodeQueryHex(value)
+		if err != nil {
+			return err
+		}
+		queries = append(queries, query)
+		return nil
+	})
 	flag.Parse()
 	if flag.NArg() != 0 {
 		log.Fatal("unexpected positional arguments; use -start and -end")
@@ -542,25 +584,52 @@ func main() {
 		fmt.Printf("  input elements: %d (eligible occurrences)\n", elements.InputCount)
 		fmt.Printf("  output elements: %d (eligible occurrences)\n", elements.OutputCount)
 		// Requested N selects standard versus experimental construction.
+		var filter []byte
 		if *groupSize > 1 {
 			// Even one-block partial groups remain experimental.
-			filter, err := buildGroupedFilter(group, *groupSize, elements.Elements, bip158P, bip158M)
+			filter, err = buildGroupedFilter(group, *groupSize, elements.Elements, bip158P, bip158M)
 			if err != nil {
 				log.Fatalf("group %d: CONSTRUCTION FAILURE: %v", index, err)
 			}
 			fmt.Printf("  unique elements: %d\n", len(elements.Elements))
 			fmt.Printf("  serialized filter bytes: %d\n", len(filter))
 			fmt.Println("  construction: experimental grouped GCS v1")
-			// Core has no reference for our grouped construction.
+		} else {
+			fmt.Printf("  total elements: %d (unique scripts)\n", len(elements.Elements))
+			// N=1 preserves the Core-compatible BIP158 baseline.
+			filter, err = buildBasicFilter(group.Blocks[0])
+			if err != nil {
+				log.Fatalf("block %d: CONSTRUCTION FAILURE: %v", group.StartHeight, err)
+			}
+		}
+		if len(queries) > 0 {
+			// Query keys follow requested N, including partial groups.
+			var key [gcs.KeySize]byte
+			if *groupSize == 1 {
+				key, err = basicFilterKey(group.Blocks[0].Hash)
+			} else {
+				key, err = experimentalGroupKey(group, *groupSize)
+			}
+			if err != nil {
+				log.Fatalf("group %d: CONSTRUCTION FAILURE: %v", index, err)
+			}
+			results, err := matchQueries(filter, key, queries, bip158P, bip158M)
+			if err != nil {
+				log.Fatalf("group %d: QUERY FAILURE: %v", index, err)
+			}
+			for i, matched := range results {
+				status := "NO MATCH (absent from filter element set)"
+				if matched {
+					status = "MATCH (possibly present)"
+				}
+				fmt.Printf("  query %x: %s\n", queries[i], status)
+			}
+		}
+		// Core has no reference for our grouped construction.
+		if *groupSize > 1 {
 			continue
 		}
-		fmt.Printf("  total elements: %d (unique scripts)\n", len(elements.Elements))
-		// N=1 preserves the Core-compatible BIP158 baseline.
 		block := group.Blocks[0]
-		filter, err := buildBasicFilter(block)
-		if err != nil {
-			log.Fatalf("block %d: CONSTRUCTION FAILURE: %v", block.Height, err)
-		}
 		reference, err := getBasicFilter(&client, username, password, block.Hash)
 		if err != nil {
 			fmt.Printf("block %d: REFERENCE UNAVAILABLE: %v\n", block.Height, err)

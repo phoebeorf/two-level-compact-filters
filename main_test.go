@@ -4,10 +4,114 @@ import (
 	"bytes"
 	"encoding/hex"
 	"errors"
+	"flag"
 	"reflect"
 	"strings"
 	"testing"
 )
+
+func TestDecodeQueryHex(t *testing.T) {
+	for _, value := range []string{"", "zz", "5", " 51", "0x51"} {
+		t.Run("invalid "+value, func(t *testing.T) {
+			if _, err := decodeQueryHex(value); err == nil {
+				t.Fatalf("accepted invalid query %q", value)
+			}
+		})
+	}
+	query, err := decodeQueryHex("AbCD")
+	if err != nil || hex.EncodeToString(query) != "abcd" {
+		t.Fatalf("unexpected decoded query %x: %v", query, err)
+	}
+}
+
+func TestRepeatableQueryFlag(t *testing.T) {
+	flags := flag.NewFlagSet("queries", flag.ContinueOnError)
+	var queries [][]byte
+	flags.Func("query", "script hex", func(value string) error {
+		query, err := decodeQueryHex(value)
+		if err != nil {
+			return err
+		}
+		queries = append(queries, query)
+		return nil
+	})
+	if err := flags.Parse([]string{"-query", "AB", "-query", "51", "-query", "ab"}); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(queries, [][]byte{{0xab}, {0x51}, {0xab}}) {
+		t.Fatalf("query order or duplicates changed: %x", queries)
+	}
+}
+
+func TestMatchQueries(t *testing.T) {
+	for _, mode := range []string{"standard", "grouped", "one-block partial"} {
+		t.Run(mode, func(t *testing.T) {
+			group := groupKeyFixture()
+			group.Blocks[0].Transactions = []ExtractedTransaction{{
+				Inputs:  []ExtractedInput{{Prevout: &ExtractedScript{Hex: "52"}}},
+				Outputs: []ExtractedOutput{{ScriptPubKeyHex: "51"}, {ScriptPubKeyHex: "51"}},
+			}}
+			if mode != "grouped" {
+				group.Blocks = group.Blocks[:1]
+				group.EndHeight = group.StartHeight
+			}
+			elements, err := collectGroupBasicElements(group)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var serialized []byte
+			if mode == "standard" {
+				serialized, err = buildBasicFilter(group.Blocks[0])
+			} else {
+				serialized, err = buildGroupedFilter(group, 3, elements.Elements, bip158P, bip158M)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			key, err := basicFilterKey(group.Blocks[0].Hash)
+			if mode != "standard" {
+				key, err = experimentalGroupKey(group, 3)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			before := append([]byte(nil), serialized...)
+			cases := []struct {
+				name    string
+				queries [][]byte
+				want    []bool
+			}{
+				{"output", [][]byte{{0x51}}, []bool{true}},
+				{"input", [][]byte{{0x52}}, []bool{true}},
+				{"duplicate", [][]byte{{0x51}, {0x51}}, []bool{true, true}},
+				{"nonmember", [][]byte{{0x53}}, []bool{false}},
+				{"mixed", [][]byte{{0x53}, {0x52}, {0x54}, {0x51}}, []bool{false, true, false, true}},
+				{"no members", [][]byte{{0x53}, {0x54}}, []bool{false, false}},
+			}
+			for _, test := range cases {
+				t.Run(test.name, func(t *testing.T) {
+					got, err := matchQueries(serialized, key, test.queries, bip158P, bip158M)
+					if err != nil || !reflect.DeepEqual(got, test.want) {
+						t.Fatalf("got %v, error %v; want %v", got, err, test.want)
+					}
+				})
+			}
+			if !bytes.Equal(before, serialized) {
+				t.Fatal("queries altered serialized filter")
+			}
+			if _, err := matchQueries(serialized, key, [][]byte{nil}, bip158P, bip158M); err == nil {
+				t.Fatal("accepted empty raw query")
+			}
+			if _, err := matchQueries(nil, key, [][]byte{{0x51}}, bip158P, bip158M); err == nil {
+				t.Fatal("accepted missing serialization")
+			}
+			got, err := matchQueries([]byte{0}, key, [][]byte{{0x51}}, bip158P, bip158M)
+			if err != nil || !reflect.DeepEqual(got, []bool{false}) {
+				t.Fatalf("empty filter: got %v, error %v", got, err)
+			}
+		})
+	}
+}
 
 func groupKeyFixture() BlockGroup {
 	return BlockGroup{StartHeight: 170, EndHeight: 171, Blocks: []ExtractedBlock{
