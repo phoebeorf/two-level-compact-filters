@@ -12,7 +12,7 @@ Can grouping N consecutive blocks and introducing higher-level filters reduce ba
 
 Milestones 1 and 2 are complete, and configurable inclusive range extraction for Milestone 3 has been verified for heights 170 through 175. For each height, the program uses cookie-authenticated RPC to call getblockhash(height), then getblock(hash, 3). It converts the RPC response into a separate thesis extraction model and writes indented JSON to `data/extracted/block-<height>.json`. Each block keeps its own height, hash, transactions, inputs, and outputs. Scripts are currently retained as hex strings.
 
-Coinbase inputs have null `previous_txid`, `previous_vout`, and `prevout`. Normal inputs preserve their outpoint; unavailable prevout data is represented as null rather than an invented empty script. Milestone 4 adds in-memory grouping of consecutive extracted blocks with configurable maximum group size N. Milestone 5A collects deduplicated raw script elements using BIP158 Basic-filter selection rules. Milestone 5B constructs standard per-block Basic GCS filters for group-size=1 and verifies their bytes against Bitcoin Core. Grouped filter construction, script querying, and experiments remain planned. No experimental results exist yet.
+Coinbase inputs have null `previous_txid`, `previous_vout`, and `prevout`. Normal inputs preserve their outpoint; unavailable prevout data is represented as null rather than an invented empty script. Milestone 4 adds in-memory grouping of consecutive extracted blocks with configurable maximum group size N. Milestone 5A collects deduplicated raw script elements using BIP158 Basic-filter selection rules. Milestone 5B constructs standard per-block Basic GCS filters for group-size=1 and verifies their bytes against Bitcoin Core. Milestone 5C constructs experimental grouped GCS filters for requested N>1 using a frozen public v1 key derivation. Script querying and experiments remain planned. No experimental results exist yet.
 
 ## Prerequisites and Running
 
@@ -36,14 +36,18 @@ After the entire range is extracted successfully, groups are formed in extractio
 Group 0: blocks 170-172
   input elements: 1 (eligible occurrences)
   output elements: 5 (eligible occurrences)
-  total elements: 5 (unique scripts)
+  unique elements: 5
+  serialized filter bytes: 14
+  construction: experimental grouped GCS v1
 Group 1: blocks 173-175
   input elements: 0 (eligible occurrences)
   output elements: 3 (eligible occurrences)
-  total elements: 3 (unique scripts)
+  unique elements: 3
+  serialized filter bytes: 9
+  construction: experimental grouped GCS v1
 ```
 
-N is a maximum, so a smaller final group is allowed. For heights 170-175, N=4 produces groups 170-173 and 174-175; N=10 produces one group containing all six blocks. N=1 constructs standard per-block Basic filters. N>1 collects an experimental union across blocks, which is not a BIP158-standard group filter. Neither case measures a complete Neutrino baseline yet.
+N is a maximum, so a smaller final group is allowed. For heights 170-175, N=4 produces groups 170-173 and 174-175. N=1 constructs standard per-block Basic filters. N>1 encodes the experimental deduplicated union across blocks, not a BIP158-standard group filter. Neither case measures a complete Neutrino baseline yet.
 
 All successfully exported blocks are retained in memory for grouping, so memory use grows with the requested range. Groups preserve whole blocks and their input/output separation. No group JSON files are written; the existing per-block files remain the persisted dataset, and data/ remains ignored by Git.
 
@@ -57,7 +61,7 @@ Malformed hex and missing required non-coinbase prevouts cause contextual errors
 
 Input and output counts are eligible occurrences before deduplication; total elements is the number of unique raw scripts in the combined set. Duplicates are removed within each block and across a group, including between inputs and outputs. For block 170, the verified counts are one input occurrence, three output occurrences, and three unique scripts. All six extracted JSON files remain byte-for-byte unchanged by this step.
 
-Run `go test ./...` for tests covering selection, byte decoding, errors, deduplication, counts, group unions, and per-block GCS construction.
+Run `go test ./...` for tests covering selection, byte decoding, errors, deduplication, counts, group unions, per-block GCS compatibility, and experimental group-key/construction behavior.
 
 ## Per-Block Basic GCS Verification
 
@@ -67,7 +71,26 @@ The existing cookie-authenticated RPC helper calls getblockfilter(hash, "basic")
 
 Key, collection, or encoding errors are CONSTRUCTION FAILURE. Reference RPC/decoding failures are REFERENCE UNAVAILABLE, never MATCH. Unavailable references or mismatches make verification exit unsuccessfully after reporting reference results. Existing extraction files remain byte-for-byte unchanged and no filter files are written.
 
-For any requested group-size greater than 1, the program only collects and reports elements and prints "Grouped GCS construction is not yet defined; no grouped filter constructed." This also applies to one-block partial groups. Group-key derivation remains an unresolved experimental design decision. No filter querying, Bloom filters, concurrency, or performance measurements were added.
+## Experimental Grouped GCS v1
+
+For requested group-size>1, each group is encoded once from collectGroupBasicElements's unique raw scripts, initially with P=19 and M=784931. These named defaults are passed as helper parameters, allowing later configuration without changing the key derivation. btcsuite BuildGCSFilter and NBytes() are reused; existing per-block filter bytes are not combined. Core comparisons are skipped because this is our experimental definition, not BIP158 or Neutrino.
+
+The frozen key definition is:
+
+```text
+tag = ASCII("bitcoin-filter-thesis/group-gcs/mainnet/v1") || 0x00
+metadata = LE64(maxGroupSize) || LE64(startHeight)
+        || LE64(endHeight) || LE64(actualBlockCount)
+members = full 32-byte internal/wire-order hashes, in height order
+digest = SHA256(tag || metadata || members)
+groupKey = digest[0:16]
+```
+
+RPC hashes are decoded and all 32 bytes reversed before inclusion. The SHA256 digest is not reversed. P and M are deliberately absent from the key. The derivation validates nonempty groups, maximum size>1, nonnegative consistent bounds, consecutive ascending member heights, inclusive count, maximum count, and valid 32-byte hash hex. It does not verify header linkage or consensus validity.
+
+The public deterministic key allows independent reproduction from headers plus agreed group metadata, but does not authenticate the filter or prove script completeness. Any requested N>1 uses this derivation even for a one-block final group. Partial groups include only actual members, with no padding.
+
+Verified runs: heights 170-175 with N=3 produced filters of 14 and 9 bytes; N=4 produced 17 and 7 bytes. Heights 170-173 with N=3 produced a 14-byte group and a 4-byte experimental one-block final group. These are serialized byte lengths, not performance experiments. The N=1 six-block comparison still reports six MATCH results, and all extraction JSON checksums remain unchanged. No filter files, querying, Bloom filters, concurrency, or performance measurements were added.
 
 ## Architecture and Project Structure
 
@@ -81,7 +104,7 @@ The planned pipeline is: Bitcoin Core RPC -> block extraction -> script elements
 2. One-block extraction: completed; block 170 retrieval, input/output extraction, and the separate JSON model are verified.
 3. Multiple-block extraction: implemented and verified for the inclusive range 170-175 and the single-height range 170-170; each block is exported separately. Negative starts and reversed ranges are rejected.
 4. Block grouping: implemented and verified for N=1, 3, 4, and 10 over heights 170-175 and for a single block with N=3. Zero and negative group sizes are rejected; block boundaries are preserved.
-5. Filter construction: Milestone 5A element collection and Milestone 5B standard per-block Basic GCS construction are implemented and tested. Blocks 170-175 match Core byte for byte; grouped GCS construction remains planned.
+5. Filter construction: Milestones 5A, 5B, and 5C are implemented and tested. N=1 blocks 170-175 match Core byte for byte; N>1 uses our experimental grouped GCS v1 definition, with no standard Core reference.
 6. Filter querying: planned; query single or multiple wallet elements and classify matches.
 7. Neutrino baseline: planned; measure per-block behavior with N = 1.
 8. Grouped/hierarchical filtering: planned; document the protocol and evaluate its trade-offs.

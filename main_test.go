@@ -9,6 +9,151 @@ import (
 	"testing"
 )
 
+func groupKeyFixture() BlockGroup {
+	return BlockGroup{StartHeight: 170, EndHeight: 171, Blocks: []ExtractedBlock{
+		{Height: 170, Hash: "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"},
+		{Height: 171, Hash: "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f"},
+	}}
+}
+
+func TestExperimentalGroupKeyVector(t *testing.T) {
+	// Expected digest independently calculated using OpenSSL SHA256.
+	group := groupKeyFixture()
+	key, err := experimentalGroupKey(group, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := hex.EncodeToString(key[:]); got != "edb5075ea3ea6d19b7b2cb09eb2e3623" {
+		t.Fatalf("frozen-layout key: got %s", got)
+	}
+	again, err := experimentalGroupKey(group, 3)
+	if err != nil || again != key {
+		t.Fatalf("nondeterministic key: %x, %v", again, err)
+	}
+	for _, change := range []string{"member hash", "maximum N", "bounds", "member hash order"} {
+		t.Run(change, func(t *testing.T) {
+			modified := groupKeyFixture()
+			n := 3
+			switch change {
+			case "member hash":
+				modified.Blocks[0].Hash = "ff" + modified.Blocks[0].Hash[2:]
+			case "maximum N":
+				n = 4
+			case "bounds":
+				modified.StartHeight++
+				modified.EndHeight++
+				for i := range modified.Blocks {
+					modified.Blocks[i].Height++
+				}
+			case "member hash order":
+				modified.Blocks[0].Hash, modified.Blocks[1].Hash = modified.Blocks[1].Hash, modified.Blocks[0].Hash
+			}
+			got, err := experimentalGroupKey(modified, n)
+			if err != nil || got == key {
+				t.Fatalf("change did not produce a new valid key: %x, %v", got, err)
+			}
+		})
+	}
+}
+
+func TestExperimentalGroupKeyValidation(t *testing.T) {
+	for _, name := range []string{"empty", "N one", "N zero", "N negative", "too many", "negative bounds", "reversed bounds", "wrong start", "wrong end", "wrong count", "gap", "duplicate", "reversed members", "malformed hash", "short hash", "long hash"} {
+		t.Run(name, func(t *testing.T) {
+			group := groupKeyFixture()
+			n := 3
+			switch name {
+			case "empty":
+				group.Blocks = nil
+			case "N one":
+				n = 1
+			case "N zero":
+				n = 0
+			case "N negative":
+				n = -1
+			case "too many":
+				n = 2
+				group.EndHeight = 172
+				group.Blocks = append(group.Blocks, ExtractedBlock{Height: 172, Hash: group.Blocks[0].Hash})
+			case "negative bounds":
+				group.StartHeight = -1
+			case "reversed bounds":
+				group.EndHeight = 169
+			case "wrong start":
+				group.StartHeight--
+			case "wrong end":
+				group.EndHeight++
+			case "wrong count":
+				group.EndHeight = 172
+				group.Blocks[1].Height = 172
+			case "gap", "duplicate":
+				group.EndHeight = 172
+				middle := 172
+				if name == "duplicate" {
+					middle = 170
+				}
+				group.Blocks[1].Height = middle
+				group.Blocks = append(group.Blocks, ExtractedBlock{Height: 172, Hash: group.Blocks[0].Hash})
+			case "reversed members":
+				group.Blocks[0], group.Blocks[1] = group.Blocks[1], group.Blocks[0]
+			case "malformed hash":
+				group.Blocks[1].Hash = "zz" + group.Blocks[1].Hash[2:]
+			case "short hash":
+				group.Blocks[1].Hash = group.Blocks[1].Hash[2:]
+			case "long hash":
+				group.Blocks[1].Hash += "00"
+			}
+			key, err := experimentalGroupKey(group, n)
+			if err == nil || key != [16]byte{} {
+				t.Fatalf("expected validation error and no key, got %x, %v", key, err)
+			}
+		})
+	}
+}
+
+func TestGroupedFilterOrderIndependence(t *testing.T) {
+	group := groupKeyFixture()
+	group.Blocks[0].Transactions = []ExtractedTransaction{{Outputs: []ExtractedOutput{
+		{ScriptPubKeyHex: "51"}, {ScriptPubKeyHex: "52"}, {ScriptPubKeyHex: "ab"},
+	}}}
+	elements, err := collectGroupBasicElements(group)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := buildGroupedFilter(group, 3, elements.Elements, bip158P, bip158M)
+	if err != nil {
+		t.Fatal(err)
+	}
+	permuted := [][]byte{elements.Elements[2], elements.Elements[0], elements.Elements[1]}
+	got, err := buildGroupedFilter(group, 3, permuted, bip158P, bip158M)
+	if err != nil || !bytes.Equal(got, want) {
+		t.Fatalf("element order changed filter: %x versus %x, %v", got, want, err)
+	}
+	if got, err := buildGroupedFilter(group, 3, permuted, 33, bip158M); err == nil || got != nil {
+		t.Fatalf("expected parameter construction error: %x, %v", got, err)
+	}
+}
+
+func TestExperimentalOneBlockPartialGroup(t *testing.T) {
+	group := groupKeyFixture()
+	group.Blocks = group.Blocks[:1]
+	group.EndHeight = group.StartHeight
+	experimental, err := experimentalGroupKey(group, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	standard, err := basicFilterKey(group.Blocks[0].Hash)
+	if err != nil || experimental == standard {
+		t.Fatalf("partial group must use experimental key: %x, %x, %v", experimental, standard, err)
+	}
+	filter, err := buildGroupedFilter(group, 3, nil, bip158P, bip158M)
+	if err != nil || !bytes.Equal(filter, []byte{0}) {
+		t.Fatalf("empty partial-group filter: %x, %v", filter, err)
+	}
+	if filter, err := buildGroupedFilter(group, 1, nil, bip158P, bip158M); err == nil || filter != nil {
+		t.Fatalf("accepted standard N in grouped helper: %x, %v", filter, err)
+	}
+}
+
 func TestBasicFilterKey(t *testing.T) {
 	key, err := basicFilterKey("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
 	if err != nil {

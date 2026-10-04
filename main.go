@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"flag"
@@ -17,6 +19,15 @@ import (
 	"github.com/btcsuite/btcd/btcutil/gcs"
 )
 
+const (
+	// Basic Rice bits and inverse false-positive target.
+	bip158P = 19
+	bip158M = 784931
+	// Our experimental namespace; not BIP158 or Neutrino.
+	groupDomainV1 = "bitcoin-filter-thesis/group-gcs/mainnet/v1\x00"
+)
+
+// RPC models decode Bitcoin Core's response fields.
 type Block struct {
 	Hash         string        `json:"hash"`
 	Height       int           `json:"height"`
@@ -49,6 +60,7 @@ type Output struct {
 	} `json:"scriptPubKey"`
 }
 
+// Thesis models preserve provenance independently of RPC layout.
 type ExtractedBlock struct {
 	Height       int                    `json:"height"`
 	Hash         string                 `json:"hash"`
@@ -62,11 +74,12 @@ type ExtractedTransaction struct {
 }
 
 type ExtractedInput struct {
-	Index        int              `json:"index"`
-	Coinbase     bool             `json:"coinbase"`
-	PreviousTXID *string          `json:"previous_txid"`
-	PreviousVout *int             `json:"previous_vout"`
-	Prevout      *ExtractedScript `json:"prevout"`
+	Index        int     `json:"index"`
+	Coinbase     bool    `json:"coinbase"`
+	PreviousTXID *string `json:"previous_txid"`
+	PreviousVout *int    `json:"previous_vout"`
+	// Nil preserves unavailable data, not empty scripts.
+	Prevout *ExtractedScript `json:"prevout"`
 }
 
 type ExtractedScript struct {
@@ -101,7 +114,7 @@ func basicFilterKey(blockHash string) ([gcs.KeySize]byte, error) {
 	if len(hash) != 32 {
 		return key, fmt.Errorf("block hash must contain 32 bytes, got %d", len(hash))
 	}
-	// RPC displays the hash in reverse order relative to Core's internal bytes.
+	// Reverse RPC display bytes into Core's internal order.
 	for i, j := 0, len(hash)-1; i < j; i, j = i+1, j-1 {
 		hash[i], hash[j] = hash[j], hash[i]
 	}
@@ -118,13 +131,88 @@ func buildBasicFilter(block ExtractedBlock) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	filter, err := gcs.BuildGCSFilter(19, 784931, key, elements.Elements)
+	filter, err := gcs.BuildGCSFilter(bip158P, bip158M, key, elements.Elements)
 	if err != nil {
 		return nil, fmt.Errorf("build Basic GCS: %w", err)
 	}
+	// NBytes includes CompactSize count, without extra parameters.
 	serialized, err := filter.NBytes()
 	if err != nil {
 		return nil, fmt.Errorf("serialize Basic GCS: %w", err)
+	}
+	return serialized, nil
+}
+
+func experimentalGroupKey(group BlockGroup, maxGroupSize int) ([gcs.KeySize]byte, error) {
+	var key [gcs.KeySize]byte
+	// Require nonempty, ordered members within declared bounds.
+	if maxGroupSize <= 1 {
+		return key, fmt.Errorf("experimental group-size must be > 1")
+	}
+	if len(group.Blocks) == 0 {
+		return key, fmt.Errorf("group must be nonempty")
+	}
+	if group.StartHeight < 0 || group.EndHeight < group.StartHeight {
+		return key, fmt.Errorf("invalid group bounds %d-%d", group.StartHeight, group.EndHeight)
+	}
+	if group.Blocks[0].Height != group.StartHeight || group.Blocks[len(group.Blocks)-1].Height != group.EndHeight {
+		return key, fmt.Errorf("group bounds disagree with first/last members")
+	}
+	count := uint64(len(group.Blocks))
+	if count != uint64(group.EndHeight)-uint64(group.StartHeight)+1 {
+		return key, fmt.Errorf("group count disagrees with inclusive bounds")
+	}
+	if len(group.Blocks) > maxGroupSize {
+		return key, fmt.Errorf("group count %d exceeds maximum %d", count, maxGroupSize)
+	}
+
+	// Layout: tag || LE64(N,start,end,count) || internal hashes.
+	// P/M remain independent encoding parameters, never key inputs.
+	message := []byte(groupDomainV1)
+	var metadata [32]byte
+	binary.LittleEndian.PutUint64(metadata[0:8], uint64(maxGroupSize))
+	binary.LittleEndian.PutUint64(metadata[8:16], uint64(group.StartHeight))
+	binary.LittleEndian.PutUint64(metadata[16:24], uint64(group.EndHeight))
+	binary.LittleEndian.PutUint64(metadata[24:32], count)
+	message = append(message, metadata[:]...)
+	for i, block := range group.Blocks {
+		if block.Height < group.StartHeight || block.Height > group.EndHeight || uint64(block.Height)-uint64(group.StartHeight) != uint64(i) {
+			return key, fmt.Errorf("group member %d: heights must be consecutive and ascending", i)
+		}
+		hash, err := hex.DecodeString(block.Hash)
+		if err != nil {
+			return key, fmt.Errorf("group member %d block %d: decode hash: %w", i, block.Height, err)
+		}
+		if len(hash) != 32 {
+			return key, fmt.Errorf("group member %d block %d: hash must contain 32 bytes", i, block.Height)
+		}
+		// Full member hashes use Core's internal/wire order.
+		for i, j := 0, len(hash)-1; i < j; i, j = i+1, j-1 {
+			hash[i], hash[j] = hash[j], hash[i]
+		}
+		message = append(message, hash...)
+	}
+	// Public inputs ensure reproducibility, not filter authentication.
+	digest := sha256.Sum256(message)
+	// Digest bytes are not RPC hashes; never reverse.
+	copy(key[:], digest[:gcs.KeySize])
+	return key, nil
+}
+
+// Elements must come from collectGroupBasicElements's deduplicated union.
+func buildGroupedFilter(group BlockGroup, maxGroupSize int, elements [][]byte, p uint8, m uint64) ([]byte, error) {
+	key, err := experimentalGroupKey(group, maxGroupSize)
+	if err != nil {
+		return nil, err
+	}
+	filter, err := gcs.BuildGCSFilter(p, m, key, elements)
+	if err != nil {
+		return nil, fmt.Errorf("build experimental grouped GCS: %w", err)
+	}
+	// Same count-prefixed serialization, different experimental key semantics.
+	serialized, err := filter.NBytes()
+	if err != nil {
+		return nil, fmt.Errorf("serialize experimental grouped GCS: %w", err)
 	}
 	return serialized, nil
 }
@@ -134,6 +222,7 @@ func getBasicFilter(client *http.Client, username, password, blockHash string) (
 	if err != nil {
 		return nil, err
 	}
+	// Compare serialized filters, never the separate filter header.
 	var response struct {
 		Filter string `json:"filter"`
 	}
@@ -154,13 +243,16 @@ func collectBlockBasicElements(block ExtractedBlock) (BasicElements, error) {
 	var result BasicElements
 	seen := make(map[string]bool)
 	for _, tx := range block.Transactions {
+		// Spent-output scripts identify input-side wallet relevance.
 		for _, input := range tx.Inputs {
+			// Coinbase creates coins; it spends no previous output.
 			if input.Coinbase {
 				continue
 			}
 			if input.Prevout == nil {
 				return BasicElements{}, fmt.Errorf("block %d transaction %s input %d: missing required prevout", block.Height, tx.TXID, input.Index)
 			}
+			// Filters hash script bytes, not hexadecimal text.
 			script, err := hex.DecodeString(input.Prevout.Hex)
 			if err != nil {
 				return BasicElements{}, fmt.Errorf("block %d transaction %s input %d: decode prevout script: %w", block.Height, tx.TXID, input.Index, err)
@@ -169,17 +261,20 @@ func collectBlockBasicElements(block ExtractedBlock) (BasicElements, error) {
 				continue
 			}
 			result.InputCount++
+			// Raw-byte equality removes duplicates across both sources.
 			key := string(script)
 			if !seen[key] {
 				seen[key] = true
 				result.Elements = append(result.Elements, script)
 			}
 		}
+		// New output scripts identify output-side wallet relevance.
 		for _, output := range tx.Outputs {
 			script, err := hex.DecodeString(output.ScriptPubKeyHex)
 			if err != nil {
 				return BasicElements{}, fmt.Errorf("block %d transaction %s output %d: decode script: %w", block.Height, tx.TXID, output.Index, err)
 			}
+			// Skip empties; OP_RETURN exclusions avoid circular commitments.
 			if len(script) == 0 || script[0] == 0x6a {
 				continue
 			}
@@ -195,6 +290,7 @@ func collectBlockBasicElements(block ExtractedBlock) (BasicElements, error) {
 }
 
 func collectGroupBasicElements(group BlockGroup) (BasicElements, error) {
+	// Union scripts, but retain source occurrence counts.
 	var result BasicElements
 	seen := make(map[string]bool)
 	for _, block := range group.Blocks {
@@ -216,6 +312,7 @@ func collectGroupBasicElements(group BlockGroup) (BasicElements, error) {
 }
 
 func groupBlocks(blocks []ExtractedBlock, groupSize int) []BlockGroup {
+	// Slice existing order; allow a smaller final group.
 	var groups []BlockGroup
 	for i := 0; i < len(blocks); {
 		count := len(blocks) - i
@@ -251,6 +348,7 @@ func extractBlock(block Block) ExtractedBlock {
 				Coinbase: input.Coinbase != nil,
 			}
 			if !extractedInput.Coinbase {
+				// Outpoints preserve valid index zero through pointers.
 				extractedInput.PreviousTXID = &input.TXID
 				extractedInput.PreviousVout = &input.Vout
 				if input.Prevout != nil {
@@ -293,6 +391,7 @@ func callRPC(client *http.Client, username, password, method string, params []an
 	if err != nil {
 		return nil, fmt.Errorf("create %s request: %w", method, err)
 	}
+	// Cookie credentials authenticate local RPC through Basic Auth.
 	req.SetBasicAuth(username, password)
 	req.Header.Set("Content-Type", "application/json")
 
@@ -327,6 +426,7 @@ func callRPC(client *http.Client, username, password, method string, params []an
 }
 
 func getBlock(client *http.Client, username, password string, height int) (Block, error) {
+	// Resolve height, then request verbosity-3 spent-output data.
 	hashResult, err := callRPC(client, username, password, "getblockhash", []any{height})
 	if err != nil {
 		return Block{}, fmt.Errorf("get hash at height %d: %w", height, err)
@@ -376,6 +476,7 @@ func writeExtractedBlock(block ExtractedBlock) (string, error) {
 }
 
 func main() {
+	// Parse and validate experiment configuration.
 	start := flag.Int("start", 170, "First block height (inclusive)")
 	end := flag.Int("end", 170, "Last block height (inclusive)")
 	groupSize := flag.Int("group-size", 1, "Maximum number of blocks per group")
@@ -393,6 +494,7 @@ func main() {
 		log.Fatal("group-size must be > 0")
 	}
 
+	// Connect to local Core using its authentication cookie.
 	home, err := os.UserHomeDir()
 	if err != nil {
 		log.Fatal(err)
@@ -406,6 +508,7 @@ func main() {
 		log.Fatal("invalid RPC cookie: expected username:password")
 	}
 	client := http.Client{Timeout: 10 * time.Second}
+	// Extract and persist the requested blocks.
 	var blocks []ExtractedBlock
 	for height := *start; height <= *end; height++ {
 		block, err := getBlock(&client, username, password, height)
@@ -423,24 +526,36 @@ func main() {
 			break
 		}
 	}
+	// Group extracted blocks using thesis parameter N.
 	groups := groupBlocks(blocks, *groupSize)
 	verificationFailed := false
 	for index, group := range groups {
+		// Collect Basic-filter elements, preserving source counts.
 		elements, err := collectGroupBasicElements(group)
 		if err != nil {
 			if *groupSize == 1 {
 				log.Fatalf("block %d: CONSTRUCTION FAILURE: %v", group.StartHeight, err)
 			}
-			log.Fatalf("collect group %d: %v", index, err)
+			log.Fatalf("group %d: CONSTRUCTION FAILURE: %v", index, err)
 		}
 		fmt.Printf("Group %d: blocks %d-%d\n", index, group.StartHeight, group.EndHeight)
 		fmt.Printf("  input elements: %d (eligible occurrences)\n", elements.InputCount)
 		fmt.Printf("  output elements: %d (eligible occurrences)\n", elements.OutputCount)
-		fmt.Printf("  total elements: %d (unique scripts)\n", len(elements.Elements))
+		// Requested N selects standard versus experimental construction.
 		if *groupSize > 1 {
-			fmt.Println("Grouped GCS construction is not yet defined; no grouped filter constructed.")
+			// Even one-block partial groups remain experimental.
+			filter, err := buildGroupedFilter(group, *groupSize, elements.Elements, bip158P, bip158M)
+			if err != nil {
+				log.Fatalf("group %d: CONSTRUCTION FAILURE: %v", index, err)
+			}
+			fmt.Printf("  unique elements: %d\n", len(elements.Elements))
+			fmt.Printf("  serialized filter bytes: %d\n", len(filter))
+			fmt.Println("  construction: experimental grouped GCS v1")
+			// Core has no reference for our grouped construction.
 			continue
 		}
+		fmt.Printf("  total elements: %d (unique scripts)\n", len(elements.Elements))
+		// N=1 preserves the Core-compatible BIP158 baseline.
 		block := group.Blocks[0]
 		filter, err := buildBasicFilter(block)
 		if err != nil {
