@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"flag"
 	"fmt"
 	"io"
 	"log"
@@ -117,7 +118,121 @@ func extractBlock(block Block) ExtractedBlock {
 	return extracted
 }
 
+func callRPC(client *http.Client, username, password, method string, params []any) (json.RawMessage, error) {
+	requestBody, err := json.Marshal(struct {
+		JSONRPC string `json:"jsonrpc"`
+		ID      string `json:"id"`
+		Method  string `json:"method"`
+		Params  []any  `json:"params"`
+	}{
+		JSONRPC: "1.0",
+		ID:      "go",
+		Method:  method,
+		Params:  params,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("encode %s request: %w", method, err)
+	}
+	req, err := http.NewRequest(http.MethodPost, "http://127.0.0.1:8332/", bytes.NewReader(requestBody))
+	if err != nil {
+		return nil, fmt.Errorf("create %s request: %w", method, err)
+	}
+	req.SetBasicAuth(username, password)
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("send %s request: %w", method, err)
+	}
+	defer resp.Body.Close()
+	responseBody, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("read %s response: %w", method, err)
+	}
+	var response struct {
+		Result json.RawMessage `json:"result"`
+		Error  json.RawMessage `json:"error"`
+		ID     json.RawMessage `json:"id"`
+	}
+	err = json.Unmarshal(responseBody, &response)
+	if err != nil {
+		return nil, fmt.Errorf("decode %s response (HTTP %s): %w", method, resp.Status, err)
+	}
+	if len(response.Error) > 0 && string(response.Error) != "null" {
+		return nil, fmt.Errorf("%s RPC error: %s", method, response.Error)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("%s HTTP status: %s", method, resp.Status)
+	}
+	if len(response.Result) == 0 || string(response.Result) == "null" {
+		return nil, fmt.Errorf("%s returned no result", method)
+	}
+	return response.Result, nil
+}
+
+func getBlock(client *http.Client, username, password string, height int) (Block, error) {
+	hashResult, err := callRPC(client, username, password, "getblockhash", []any{height})
+	if err != nil {
+		return Block{}, fmt.Errorf("get hash at height %d: %w", height, err)
+	}
+	var blockHash string
+	if err := json.Unmarshal(hashResult, &blockHash); err != nil {
+		return Block{}, fmt.Errorf("decode hash at height %d: %w", height, err)
+	}
+	if blockHash == "" {
+		return Block{}, fmt.Errorf("getblockhash returned an empty hash at height %d", height)
+	}
+	blockResult, err := callRPC(client, username, password, "getblock", []any{blockHash, 3})
+	if err != nil {
+		return Block{}, fmt.Errorf("get block at height %d: %w", height, err)
+	}
+	var block Block
+	if err := json.Unmarshal(blockResult, &block); err != nil {
+		return Block{}, fmt.Errorf("decode block at height %d: %w", height, err)
+	}
+	if block.Height != height || block.Hash != blockHash {
+		return Block{}, fmt.Errorf("block at height %d returned mismatched height/hash: %d/%s", height, block.Height, block.Hash)
+	}
+	return block, nil
+}
+
+func writeExtractedBlock(block ExtractedBlock) (string, error) {
+	outputPath := filepath.Join("data", "extracted", fmt.Sprintf("block-%d.json", block.Height))
+	err := os.MkdirAll(filepath.Dir(outputPath), 0755)
+	if err != nil {
+		return "", fmt.Errorf("create output directory: %w", err)
+	}
+	file, err := os.Create(outputPath)
+	if err != nil {
+		return "", fmt.Errorf("create %s: %w", outputPath, err)
+	}
+	encoder := json.NewEncoder(file)
+	encoder.SetIndent("", "  ")
+	encodeErr := encoder.Encode(block)
+	closeErr := file.Close()
+	if encodeErr != nil {
+		return "", fmt.Errorf("encode %s: %w", outputPath, encodeErr)
+	}
+	if closeErr != nil {
+		return "", fmt.Errorf("close %s: %w", outputPath, closeErr)
+	}
+	return outputPath, nil
+}
+
 func main() {
+	start := flag.Int("start", 170, "First block height (inclusive)")
+	end := flag.Int("end", 170, "Last block height (inclusive)")
+	flag.Parse()
+	if flag.NArg() != 0 {
+		log.Fatal("unexpected positional arguments; use -start and -end")
+	}
+	if *start < 0 {
+		log.Fatal("start must be >= 0")
+	}
+	if *end < *start {
+		log.Fatal("end must be >= start")
+	}
+
 	home, err := os.UserHomeDir()
 	if err != nil {
 		log.Fatal(err)
@@ -130,144 +245,19 @@ func main() {
 	if !ok || username == "" || password == "" {
 		log.Fatal("invalid RPC cookie: expected username:password")
 	}
-
-	body := strings.NewReader(`{"jsonrpc":"1.0","id":"go","method":"getblockhash","params":[170]}`)
-	req, err := http.NewRequest(http.MethodPost, "http://127.0.0.1:8332/", body)
-	if err != nil {
-		log.Fatal(err)
-	}
-	req.SetBasicAuth(username, password)
-	req.Header.Set("Content-Type", "application/json")
-
 	client := http.Client{Timeout: 10 * time.Second}
-	resp, err := client.Do(req)
-	if err != nil {
-		log.Fatal(err)
-	}
-	defer resp.Body.Close()
-
-	response, err := io.ReadAll(resp.Body)
-	if err != nil {
-		log.Fatal(err)
-	}
-	var hashResponse struct {
-		Result json.RawMessage `json:"result"`
-		Error  json.RawMessage `json:"error"`
-		ID     json.RawMessage `json:"id"`
-	}
-	err = json.Unmarshal(response, &hashResponse)
-	if err != nil {
-		log.Fatal(err)
-	}
-	if len(hashResponse.Error) > 0 && string(hashResponse.Error) != "null" {
-		log.Fatalf("getblockhash RPC error: %s", hashResponse.Error)
-	}
-	if resp.StatusCode != http.StatusOK {
-		log.Fatalf("RPC HTTP status: %s", resp.Status)
-	}
-	var blockHash string
-	err = json.Unmarshal(hashResponse.Result, &blockHash)
-	if err != nil {
-		log.Fatal(err)
-	}
-	if blockHash == "" {
-		log.Fatal("getblockhash returned an empty block hash")
-	}
-
-	requestBody, err := json.Marshal(struct {
-		JSONRPC string `json:"jsonrpc"`
-		ID      string `json:"id"`
-		Method  string `json:"method"`
-		Params  []any  `json:"params"`
-	}{
-		JSONRPC: "1.0",
-		ID:      "go",
-		Method:  "getblock",
-		Params:  []any{blockHash, 3},
-	})
-	if err != nil {
-		log.Fatal(err)
-	}
-	blockReq, err := http.NewRequest(http.MethodPost, "http://127.0.0.1:8332/", bytes.NewReader(requestBody))
-	if err != nil {
-		log.Fatal(err)
-	}
-	blockReq.SetBasicAuth(username, password)
-	blockReq.Header.Set("Content-Type", "application/json")
-
-	blockResp, err := client.Do(blockReq)
-	if err != nil {
-		log.Fatal(err)
-	}
-	defer blockResp.Body.Close()
-	blockResponseBody, err := io.ReadAll(blockResp.Body)
-	if err != nil {
-		log.Fatal(err)
-	}
-	var blockResponse struct {
-		Result json.RawMessage `json:"result"`
-		Error  json.RawMessage `json:"error"`
-		ID     json.RawMessage `json:"id"`
-	}
-	err = json.Unmarshal(blockResponseBody, &blockResponse)
-	if err != nil {
-		log.Fatal(err)
-	}
-	if len(blockResponse.Error) > 0 && string(blockResponse.Error) != "null" {
-		log.Fatalf("getblock RPC error: %s", blockResponse.Error)
-	}
-	if blockResp.StatusCode != http.StatusOK {
-		log.Fatalf("RPC HTTP status: %s", blockResp.Status)
-	}
-	var block Block
-	err = json.Unmarshal(blockResponse.Result, &block)
-	if err != nil {
-		log.Fatal(err)
-	}
-	fmt.Printf("Block %d\n", block.Height)
-	for _, tx := range block.Transactions {
-		fmt.Printf("TX %s\n", tx.TXID)
-		for index, input := range tx.Inputs {
-			if input.Coinbase != nil {
-				fmt.Printf("  input %d: coinbase (no previous output)\n", index)
-				continue
-			}
-
-			fmt.Printf("  input %d: spends %s:%d\n",
-				index, input.TXID, input.Vout)
-			if input.Prevout == nil {
-				fmt.Println("    prevout script: unavailable")
-				continue
-			}
-
-			fmt.Printf("    prevout script: %s\n",
-				input.Prevout.ScriptPubKey.Hex)
+	for height := *start; height <= *end; height++ {
+		block, err := getBlock(&client, username, password, height)
+		if err != nil {
+			log.Fatalf("extract block %d: %v", height, err)
 		}
-		for _, output := range tx.Outputs {
-			fmt.Printf("  output %d: %s\n",
-				output.Index, output.ScriptPubKey.Hex)
+		outputPath, err := writeExtractedBlock(extractBlock(block))
+		if err != nil {
+			log.Fatalf("extract block %d: %v", height, err)
+		}
+		fmt.Printf("Extracted block %d -> %s\n", height, outputPath)
+		if height == *end {
+			break
 		}
 	}
-
-	extractedBlock := extractBlock(block)
-	outputPath := filepath.Join("data", "extracted", "block-170.json")
-	err = os.MkdirAll(filepath.Dir(outputPath), 0755)
-	if err != nil {
-		log.Fatal(err)
-	}
-	file, err := os.Create(outputPath)
-	if err != nil {
-		log.Fatal(err)
-	}
-	encoder := json.NewEncoder(file)
-	encoder.SetIndent("", "  ")
-	encodeErr := encoder.Encode(extractedBlock)
-	closeErr := file.Close()
-	if encodeErr != nil {
-		log.Fatal(encodeErr)
-	}
-	if closeErr != nil {
-		log.Fatal(closeErr)
-	}
-	fmt.Printf("JSON output: %s\n", outputPath)
 }
