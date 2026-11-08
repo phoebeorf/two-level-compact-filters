@@ -90,7 +90,11 @@ Run from the repository root:
 go run . -start 170 -end 175 -group-size 1
 go run . -start 170 -end 175 -group-size 3
 go run . -start 170 -end 175 -group-size 3 -query 51 -query 52
+go run . -start 170 -end 175 -cache-dir /tmp/block-cache
+go run . -start 170 -end 175 -refresh
 ```
+
+Extracted blocks are cached as gzip-compressed JSON files, `block-N.json.gz`, in `-cache-dir` (default `data/extracted`). For each height the program always calls `getblockhash`. It skips `getblock` only when the cached file holds that same hash. A different hash, for example after a reorg, triggers a refetch and overwrites the file. `-refresh` ignores the cache and refetches every block. A corrupt cache file (bad gzip or JSON, wrong height, empty hash, no transactions) stops the run with an error naming the file; delete it or rerun with `-refresh`. Files are written atomically via a temporary `.block-N.json.gz.tmp-*` file and a rename. Bitcoin Core RPC is still required with a full cache, both for `getblockhash` and for N=1 verification.
 
 Start/end are inclusive and each defaults to 170. Group-size defaults to 1 and must be positive. Repeat -query for multiple script-hex values; these example scripts are not guaranteed members. Empty, malformed, and odd-length hex is rejected before RPC access. Printed hex is lowercase and query order is preserved. Queries never affect construction.
 
@@ -112,7 +116,7 @@ These are correctness checks, not measured evidence of lower light-client costs.
 
 ## Current Status
 
-Extraction, per-block JSON export, grouping, standard/experimental GCS construction, and single/multiple raw-script queries are implemented. Generated JSON is stored under data/extracted/ and ignored by Git; filters remain in memory.
+Extraction, a per-block local cache, grouping, standard/experimental GCS construction, and single/multiple raw-script queries are implemented. Extracted blocks are cached as `block-N.json.gz` under data/extracted/ by default and ignored by Git; filters remain in memory.
 
 Limitations include fixed local mainnet RPC/cookie paths, fixed CLI filter parameters, full-range memory retention, reliance on Core's retained block/undo data, and no missing-prevout fallback or automatic reorg handling.
 

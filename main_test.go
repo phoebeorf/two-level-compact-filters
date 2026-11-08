@@ -2,9 +2,12 @@ package main
 
 import (
 	"bytes"
+	"compress/gzip"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"flag"
+	"os"
 	"reflect"
 	"strings"
 	"testing"
@@ -465,5 +468,243 @@ func TestCollectGroupBasicElementsMissingPrevout(t *testing.T) {
 	}
 	if len(got.Elements) != 0 || got.InputCount != 0 || got.OutputCount != 0 {
 		t.Fatalf("returned partial group on error: %+v", got)
+	}
+}
+
+var (
+	cacheHashA = strings.Repeat("aa", 32)
+	cacheHashB = strings.Repeat("bb", 32)
+)
+
+// One coinbase input (nil outpoint/prevout) and one normal input (vout 0).
+func cacheFixtureBlock(height int, hash string) ExtractedBlock {
+	previousTXID := strings.Repeat("cd", 32)
+	previousVout := 0
+	return ExtractedBlock{
+		Height: height,
+		Hash:   hash,
+		Transactions: []ExtractedTransaction{
+			{
+				TXID:    strings.Repeat("01", 32),
+				Inputs:  []ExtractedInput{{Index: 0, Coinbase: true}},
+				Outputs: []ExtractedOutput{{Index: 0, ScriptPubKeyHex: "51", ScriptType: "nonstandard"}},
+			},
+			{
+				TXID: strings.Repeat("02", 32),
+				Inputs: []ExtractedInput{{
+					Index:        0,
+					PreviousTXID: &previousTXID,
+					PreviousVout: &previousVout,
+					Prevout:      &ExtractedScript{Hex: "52", Type: "nonstandard"},
+				}},
+				Outputs: []ExtractedOutput{{Index: 0, ScriptPubKeyHex: "53"}},
+			},
+		},
+	}
+}
+
+func gzipBytes(t *testing.T, data []byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	if _, err := gz.Write(data); err != nil {
+		t.Fatal(err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func TestCachedBlockRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	want := cacheFixtureBlock(5, cacheHashA)
+	path, err := writeCachedBlock(dir, want)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if path != cachePath(dir, 5) {
+		t.Fatalf("path = %s, want %s", path, cachePath(dir, 5))
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0644 {
+		t.Errorf("mode = %o, want 644", info.Mode().Perm())
+	}
+	// Only the final file remains; no temp leftovers.
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "block-5.json.gz" {
+		t.Fatalf("directory entries = %v, want only block-5.json.gz", entries)
+	}
+
+	got, found, err := readCachedBlock(path, 5)
+	if err != nil || !found {
+		t.Fatalf("readCachedBlock = found %v, err %v", found, err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("round trip mismatch:\n got %+v\nwant %+v", got, want)
+	}
+	coinbase := got.Transactions[0].Inputs[0]
+	if coinbase.PreviousTXID != nil || coinbase.PreviousVout != nil || coinbase.Prevout != nil {
+		t.Errorf("coinbase input nil fields became non-nil: %+v", coinbase)
+	}
+	normal := got.Transactions[1].Inputs[0]
+	if normal.PreviousVout == nil || *normal.PreviousVout != 0 || normal.Prevout == nil {
+		t.Errorf("normal input lost outpoint or prevout: %+v", normal)
+	}
+}
+
+func TestReadCachedBlockMissing(t *testing.T) {
+	_, found, err := readCachedBlock(cachePath(t.TempDir(), 5), 5)
+	if err != nil || found {
+		t.Fatalf("missing file: found %v, err %v; want false, nil", found, err)
+	}
+}
+
+func TestReadCachedBlockCorrupt(t *testing.T) {
+	validJSON, err := json.Marshal(cacheFixtureBlock(5, cacheHashA))
+	if err != nil {
+		t.Fatal(err)
+	}
+	validGzip := gzipBytes(t, validJSON)
+	jsonOf := func(block ExtractedBlock) []byte {
+		data, err := json.Marshal(block)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return gzipBytes(t, data)
+	}
+	emptyHash := cacheFixtureBlock(5, "")
+	noTransactions := cacheFixtureBlock(5, cacheHashA)
+	noTransactions.Transactions = nil
+
+	tests := []struct {
+		name    string
+		content []byte
+		reason  string
+	}{
+		{"not gzip", []byte("plain text"), "invalid gzip"},
+		// Dropping the 8-byte trailer removes the checksum and size.
+		{"truncated gzip", validGzip[:len(validGzip)-8], "invalid gzip"},
+		{"invalid JSON", gzipBytes(t, []byte("{not json")), "invalid JSON"},
+		{"data after JSON", gzipBytes(t, append(validJSON, []byte(" extra")...)), "invalid JSON"},
+		{"wrong height", jsonOf(cacheFixtureBlock(6, cacheHashA)), "contains height 6, expected 5"},
+		{"empty hash", jsonOf(emptyHash), "empty block hash"},
+		{"no transactions", jsonOf(noTransactions), "no transactions"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			path := cachePath(t.TempDir(), 5)
+			if err := os.WriteFile(path, tt.content, 0644); err != nil {
+				t.Fatal(err)
+			}
+			_, found, err := readCachedBlock(path, 5)
+			if err == nil {
+				t.Fatal("expected error, got nil")
+			}
+			if found {
+				t.Error("found = true for corrupt file")
+			}
+			if !strings.Contains(err.Error(), path) || !strings.Contains(err.Error(), tt.reason) {
+				t.Errorf("error %q should name %s and contain %q", err, path, tt.reason)
+			}
+		})
+	}
+}
+
+// fakeFetch stands in for Bitcoin Core and counts how often it is called.
+func fakeFetch(height int, calls *int) func(string) (ExtractedBlock, error) {
+	return func(hash string) (ExtractedBlock, error) {
+		*calls++
+		return cacheFixtureBlock(height, hash), nil
+	}
+}
+
+func TestLoadBlockMissingFetchesAndWrites(t *testing.T) {
+	dir := t.TempDir()
+	calls := 0
+	loaded, err := loadBlock(dir, 5, cacheHashA, false, fakeFetch(5, &calls))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if calls != 1 || loaded.FromCache || loaded.StaleHash {
+		t.Fatalf("calls %d, loaded %+v; want one fetch, not from cache", calls, loaded)
+	}
+	if _, found, err := readCachedBlock(cachePath(dir, 5), 5); err != nil || !found {
+		t.Fatalf("cache file not written: found %v, err %v", found, err)
+	}
+}
+
+func TestLoadBlockCacheHit(t *testing.T) {
+	dir := t.TempDir()
+	if _, err := writeCachedBlock(dir, cacheFixtureBlock(5, cacheHashA)); err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	loaded, err := loadBlock(dir, 5, cacheHashA, false, fakeFetch(5, &calls))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if calls != 0 || !loaded.FromCache || loaded.Block.Hash != cacheHashA {
+		t.Fatalf("calls %d, loaded %+v; want cache hit without fetch", calls, loaded)
+	}
+}
+
+func TestLoadBlockStaleHashRefetches(t *testing.T) {
+	dir := t.TempDir()
+	if _, err := writeCachedBlock(dir, cacheFixtureBlock(5, cacheHashA)); err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	// Core now reports hash B at height 5, e.g. after a reorg.
+	loaded, err := loadBlock(dir, 5, cacheHashB, false, fakeFetch(5, &calls))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if calls != 1 || loaded.FromCache || !loaded.StaleHash || loaded.Block.Hash != cacheHashB {
+		t.Fatalf("calls %d, loaded %+v; want one refetch of hash B", calls, loaded)
+	}
+	rewritten, _, err := readCachedBlock(cachePath(dir, 5), 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rewritten.Hash != cacheHashB {
+		t.Fatalf("cache file hash = %s, want %s", rewritten.Hash, cacheHashB)
+	}
+}
+
+func TestLoadBlockRefreshIgnoresCache(t *testing.T) {
+	dir := t.TempDir()
+	if _, err := writeCachedBlock(dir, cacheFixtureBlock(5, cacheHashA)); err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	loaded, err := loadBlock(dir, 5, cacheHashA, true, fakeFetch(5, &calls))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if calls != 1 || loaded.FromCache || loaded.StaleHash {
+		t.Fatalf("calls %d, loaded %+v; want refetch under -refresh", calls, loaded)
+	}
+}
+
+func TestLoadBlockCorruptFileIsNotRefetched(t *testing.T) {
+	dir := t.TempDir()
+	path := cachePath(dir, 5)
+	if err := os.WriteFile(path, []byte("garbage"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	_, err := loadBlock(dir, 5, cacheHashA, false, fakeFetch(5, &calls))
+	if err == nil || !strings.Contains(err.Error(), path) {
+		t.Fatalf("err = %v; want error naming %s", err, path)
+	}
+	if calls != 0 {
+		t.Fatalf("fetch called %d times; corrupt files must not be silently refetched", calls)
 	}
 }

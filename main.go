@@ -2,13 +2,16 @@ package main
 
 import (
 	"bytes"
+	"compress/gzip"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"log"
 	"net/http"
 	"os"
@@ -459,19 +462,24 @@ func callRPC(client *http.Client, username, password, method string, params []an
 	return response.Result, nil
 }
 
-func getBlock(client *http.Client, username, password string, height int) (Block, error) {
-	// Resolve height, then request verbosity-3 spent-output data.
+// getBlockHash is cheap; it decides whether a cached block is still current.
+func getBlockHash(client *http.Client, username, password string, height int) (string, error) {
 	hashResult, err := callRPC(client, username, password, "getblockhash", []any{height})
 	if err != nil {
-		return Block{}, fmt.Errorf("get hash at height %d: %w", height, err)
+		return "", fmt.Errorf("get hash at height %d: %w", height, err)
 	}
 	var blockHash string
 	if err := json.Unmarshal(hashResult, &blockHash); err != nil {
-		return Block{}, fmt.Errorf("decode hash at height %d: %w", height, err)
+		return "", fmt.Errorf("decode hash at height %d: %w", height, err)
 	}
 	if blockHash == "" {
-		return Block{}, fmt.Errorf("getblockhash returned an empty hash at height %d", height)
+		return "", fmt.Errorf("getblockhash returned an empty hash at height %d", height)
 	}
+	return blockHash, nil
+}
+
+func getBlock(client *http.Client, username, password string, height int, blockHash string) (Block, error) {
+	// Verbosity 3 includes spent-output (prevout) data.
 	blockResult, err := callRPC(client, username, password, "getblock", []any{blockHash, 3})
 	if err != nil {
 		return Block{}, fmt.Errorf("get block at height %d: %w", height, err)
@@ -486,33 +494,146 @@ func getBlock(client *http.Client, username, password string, height int) (Block
 	return block, nil
 }
 
-func writeExtractedBlock(block ExtractedBlock) (string, error) {
-	outputPath := filepath.Join("data", "extracted", fmt.Sprintf("block-%d.json", block.Height))
-	err := os.MkdirAll(filepath.Dir(outputPath), 0755)
+func cachePath(cacheDir string, height int) string {
+	return filepath.Join(cacheDir, fmt.Sprintf("block-%d.json.gz", height))
+}
+
+// readCachedBlock reports found=false only when the file does not exist.
+// Any unreadable or implausible file is an error naming that file.
+func readCachedBlock(path string, height int) (ExtractedBlock, bool, error) {
+	file, err := os.Open(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return ExtractedBlock{}, false, nil
+	}
 	if err != nil {
-		return "", fmt.Errorf("create output directory: %w", err)
+		return ExtractedBlock{}, false, fmt.Errorf("open cache file %s: %w", path, err)
 	}
-	file, err := os.Create(outputPath)
+	defer file.Close()
+
+	corrupt := func(reason string, err error) error {
+		if err != nil {
+			reason = fmt.Sprintf("%s: %v", reason, err)
+		}
+		return fmt.Errorf("corrupt cache file %s: %s (delete it or rerun with -refresh)", path, reason)
+	}
+	reader, err := gzip.NewReader(file)
 	if err != nil {
-		return "", fmt.Errorf("create %s: %w", outputPath, err)
+		return ExtractedBlock{}, false, corrupt("invalid gzip", err)
 	}
-	encoder := json.NewEncoder(file)
-	encoder.SetIndent("", "  ")
-	encodeErr := encoder.Encode(block)
-	closeErr := file.Close()
-	if encodeErr != nil {
-		return "", fmt.Errorf("encode %s: %w", outputPath, encodeErr)
+	defer reader.Close()
+	// Reading to EOF makes gzip verify its checksum, catching truncation.
+	data, err := io.ReadAll(reader)
+	if err != nil {
+		return ExtractedBlock{}, false, corrupt("invalid gzip", err)
 	}
-	if closeErr != nil {
-		return "", fmt.Errorf("close %s: %w", outputPath, closeErr)
+	var block ExtractedBlock
+	// Unmarshal also rejects any non-whitespace data after the JSON value.
+	if err := json.Unmarshal(data, &block); err != nil {
+		return ExtractedBlock{}, false, corrupt("invalid JSON", err)
 	}
-	return outputPath, nil
+	if block.Height != height {
+		return ExtractedBlock{}, false, corrupt(fmt.Sprintf("contains height %d, expected %d", block.Height, height), nil)
+	}
+	if block.Hash == "" {
+		return ExtractedBlock{}, false, corrupt("empty block hash", nil)
+	}
+	// Every real block has at least its coinbase transaction.
+	if len(block.Transactions) == 0 {
+		return ExtractedBlock{}, false, corrupt("no transactions", nil)
+	}
+	return block, true, nil
+}
+
+// writeCachedBlock writes atomically: temp file in the same directory, then
+// rename. A crash leaves either the old file or the new one, never half of one.
+// The directory must already exist.
+func writeCachedBlock(cacheDir string, block ExtractedBlock) (string, error) {
+	finalPath := cachePath(cacheDir, block.Height)
+	// Leading dot and .tmp- suffix: leftovers never look like cache entries.
+	tmp, err := os.CreateTemp(cacheDir, fmt.Sprintf(".block-%d.json.gz.tmp-*", block.Height))
+	if err != nil {
+		return "", fmt.Errorf("create temp file for %s: %w", finalPath, err)
+	}
+	tmpPath := tmp.Name()
+	renamed := false
+	defer func() {
+		// On any failure, clean up; after Rename the temp name is gone.
+		if !renamed {
+			tmp.Close()
+			os.Remove(tmpPath)
+		}
+	}()
+
+	gz := gzip.NewWriter(tmp)
+	if err := json.NewEncoder(gz).Encode(block); err != nil {
+		return "", fmt.Errorf("encode %s: %w", tmpPath, err)
+	}
+	// Close flushes the remaining compressed data and the gzip checksum.
+	if err := gz.Close(); err != nil {
+		return "", fmt.Errorf("compress %s: %w", tmpPath, err)
+	}
+	// CreateTemp uses 0600; cache files are ordinary readable data.
+	if err := tmp.Chmod(0644); err != nil {
+		return "", fmt.Errorf("chmod %s: %w", tmpPath, err)
+	}
+	// Sync forces the bytes to disk before the rename makes them visible.
+	if err := tmp.Sync(); err != nil {
+		return "", fmt.Errorf("sync %s: %w", tmpPath, err)
+	}
+	if err := tmp.Close(); err != nil {
+		return "", fmt.Errorf("close %s: %w", tmpPath, err)
+	}
+	if err := os.Rename(tmpPath, finalPath); err != nil {
+		return "", fmt.Errorf("rename %s to %s: %w", tmpPath, finalPath, err)
+	}
+	renamed = true
+	return finalPath, nil
+}
+
+type loadedBlock struct {
+	Block     ExtractedBlock
+	FromCache bool
+	// StaleHash: a cache file existed but held another hash (e.g. reorg).
+	StaleHash bool
+	Path      string
+}
+
+// loadBlock uses the cache when it holds the expected hash; otherwise it
+// calls fetch and rewrites the cache file. fetch is a parameter so tests
+// can replace Bitcoin Core with a fake.
+func loadBlock(cacheDir string, height int, hash string, refresh bool, fetch func(hash string) (ExtractedBlock, error)) (loadedBlock, error) {
+	path := cachePath(cacheDir, height)
+	stale := false
+	if !refresh {
+		cached, found, err := readCachedBlock(path, height)
+		if err != nil {
+			return loadedBlock{}, err
+		}
+		if found && cached.Hash == hash {
+			return loadedBlock{Block: cached, FromCache: true, Path: path}, nil
+		}
+		stale = found
+	}
+	block, err := fetch(hash)
+	if err != nil {
+		return loadedBlock{}, err
+	}
+	if block.Height != height || block.Hash != hash {
+		return loadedBlock{}, fmt.Errorf("fetched block %d/%s, expected %d/%s", block.Height, block.Hash, height, hash)
+	}
+	path, err = writeCachedBlock(cacheDir, block)
+	if err != nil {
+		return loadedBlock{}, fmt.Errorf("write cache: %w", err)
+	}
+	return loadedBlock{Block: block, StaleHash: stale, Path: path}, nil
 }
 
 func main() {
 	start := flag.Int("start", 170, "First block height (inclusive)")
 	end := flag.Int("end", 170, "Last block height (inclusive)")
 	groupSize := flag.Int("group-size", 1, "Maximum number of blocks per group")
+	cacheDir := flag.String("cache-dir", filepath.Join("data", "extracted"), "Directory for cached extracted blocks")
+	refresh := flag.Bool("refresh", false, "Ignore the cache and refetch every block via RPC")
 	var queries [][]byte
 	flag.Func("query", "Script hex to query (repeatable)", func(value string) error {
 		query, err := decodeQueryHex(value)
@@ -535,6 +656,12 @@ func main() {
 	if *groupSize <= 0 {
 		log.Fatal("group-size must be > 0")
 	}
+	if *cacheDir == "" {
+		log.Fatal("cache-dir must be nonempty")
+	}
+	if err := os.MkdirAll(*cacheDir, 0755); err != nil {
+		log.Fatalf("create cache directory: %v", err)
+	}
 
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -550,22 +677,42 @@ func main() {
 	}
 	client := http.Client{Timeout: 10 * time.Second}
 	var blocks []ExtractedBlock
+	fromCache, viaRPC := 0, 0
+	loadStart := time.Now()
 	for height := *start; height <= *end; height++ {
-		block, err := getBlock(&client, username, password, height)
+		hash, err := getBlockHash(&client, username, password, height)
 		if err != nil {
-			log.Fatalf("extract block %d: %v", height, err)
+			log.Fatalf("load block %d: %v", height, err)
 		}
-		extracted := extractBlock(block)
-		outputPath, err := writeExtractedBlock(extracted)
+		// Called by loadBlock only on a cache miss, stale hash, or -refresh.
+		fetch := func(hash string) (ExtractedBlock, error) {
+			block, err := getBlock(&client, username, password, height, hash)
+			if err != nil {
+				return ExtractedBlock{}, err
+			}
+			return extractBlock(block), nil
+		}
+		loaded, err := loadBlock(*cacheDir, height, hash, *refresh, fetch)
 		if err != nil {
-			log.Fatalf("extract block %d: %v", height, err)
+			log.Fatalf("load block %d: %v", height, err)
 		}
-		blocks = append(blocks, extracted)
-		fmt.Printf("Extracted block %d -> %s\n", height, outputPath)
+		if loaded.FromCache {
+			fromCache++
+			fmt.Printf("block %d: cache\n", height)
+		} else {
+			viaRPC++
+			if loaded.StaleHash {
+				fmt.Printf("block %d: cached hash differs, refetched\n", height)
+			}
+			fmt.Printf("block %d: RPC -> %s\n", height, loaded.Path)
+		}
+		blocks = append(blocks, loaded.Block)
 		if height == *end {
 			break
 		}
 	}
+	fmt.Printf("Block loading: %d blocks (%d from cache, %d via RPC) in %s\n",
+		len(blocks), fromCache, viaRPC, time.Since(loadStart).Round(time.Millisecond))
 	groups := groupBlocks(blocks, *groupSize)
 	verificationFailed := false
 	for index, group := range groups {
