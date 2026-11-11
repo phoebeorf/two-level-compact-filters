@@ -32,8 +32,10 @@ const (
 
 // RPC models decode Bitcoin Core's response fields.
 type Block struct {
-	Hash         string        `json:"hash"`
-	Height       int           `json:"height"`
+	Hash   string `json:"hash"`
+	Height int    `json:"height"`
+	// Full serialized size including witness data, as reported by getblock.
+	Size         int           `json:"size"`
 	Transactions []Transaction `json:"tx"`
 }
 
@@ -65,8 +67,11 @@ type Output struct {
 
 // Thesis models preserve provenance independently of RPC layout.
 type ExtractedBlock struct {
-	Height       int                    `json:"height"`
-	Hash         string                 `json:"hash"`
+	Height int    `json:"height"`
+	Hash   string `json:"hash"`
+	// Serialized block size in bytes. Older cache files lack the field and
+	// decode as 0, meaning "unknown"; they remain valid for filter work.
+	Size         int                    `json:"size"`
 	Transactions []ExtractedTransaction `json:"transactions"`
 }
 
@@ -106,6 +111,83 @@ type BasicElements struct {
 	Elements    [][]byte
 	InputCount  int
 	OutputCount int
+}
+
+// blockID is the part of a block that group-key-v1 depends on.
+type blockID struct {
+	Height int
+	Hash   string
+}
+
+// compactBlock is all the streaming path keeps of a loaded block: its
+// identity, size, transaction count and deduplicated Basic elements.
+type compactBlock struct {
+	Height   int
+	Hash     string
+	Size     int
+	TxCount  int
+	Elements BasicElements
+}
+
+type compactGroup struct {
+	StartHeight int
+	EndHeight   int
+	Blocks      []compactBlock
+}
+
+func (g compactGroup) ids() []blockID {
+	ids := make([]blockID, len(g.Blocks))
+	for i, block := range g.Blocks {
+		ids[i] = blockID{Height: block.Height, Hash: block.Hash}
+	}
+	return ids
+}
+
+func compactBlockOf(block ExtractedBlock) (compactBlock, error) {
+	elements, err := collectBlockBasicElements(block)
+	if err != nil {
+		return compactBlock{}, err
+	}
+	return compactBlock{
+		Height:   block.Height,
+		Hash:     block.Hash,
+		Size:     block.Size,
+		TxCount:  len(block.Transactions),
+		Elements: elements,
+	}, nil
+}
+
+// groupAccumulator releases each group as soon as it is complete: after size
+// blocks, or at the last requested height for a smaller final group. It
+// yields the same groups as groupBlocks does for the whole range.
+type groupAccumulator struct {
+	size   int
+	end    int
+	blocks []compactBlock
+}
+
+// bounds returns the first and last height of the group that the block at
+// height belongs to, before that block is added; used to label errors.
+func (a *groupAccumulator) bounds(height int) (int, int) {
+	start := height
+	if len(a.blocks) > 0 {
+		start = a.blocks[0].Height
+	}
+	last := start + a.size - 1
+	if last > a.end {
+		last = a.end
+	}
+	return start, last
+}
+
+func (a *groupAccumulator) add(block compactBlock) (compactGroup, bool) {
+	a.blocks = append(a.blocks, block)
+	if len(a.blocks) < a.size && block.Height != a.end {
+		return compactGroup{}, false
+	}
+	group := compactGroup{StartHeight: a.blocks[0].Height, EndHeight: block.Height, Blocks: a.blocks}
+	a.blocks = nil
+	return group, true
 }
 
 func decodeQueryHex(value string) ([]byte, error) {
@@ -163,11 +245,17 @@ func buildBasicFilter(block ExtractedBlock) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("collect Basic elements: %w", err)
 	}
-	key, err := basicFilterKey(block.Hash)
+	return buildBasicFilterFromElements(block.Hash, elements.Elements)
+}
+
+// buildBasicFilterFromElements builds the standard BIP158 Basic filter from
+// elements already collected with collectBlockBasicElements.
+func buildBasicFilterFromElements(blockHash string, elements [][]byte) ([]byte, error) {
+	key, err := basicFilterKey(blockHash)
 	if err != nil {
 		return nil, err
 	}
-	filter, err := gcs.BuildGCSFilter(bip158P, bip158M, key, elements.Elements)
+	filter, err := gcs.BuildGCSFilter(bip158P, bip158M, key, elements)
 	if err != nil {
 		return nil, fmt.Errorf("build Basic GCS: %w", err)
 	}
@@ -180,25 +268,33 @@ func buildBasicFilter(block ExtractedBlock) ([]byte, error) {
 }
 
 func experimentalGroupKey(group BlockGroup, maxGroupSize int) ([gcs.KeySize]byte, error) {
+	members := make([]blockID, len(group.Blocks))
+	for i, block := range group.Blocks {
+		members[i] = blockID{Height: block.Height, Hash: block.Hash}
+	}
+	return experimentalGroupKeyFor(group.StartHeight, group.EndHeight, members, maxGroupSize)
+}
+
+func experimentalGroupKeyFor(startHeight, endHeight int, members []blockID, maxGroupSize int) ([gcs.KeySize]byte, error) {
 	var key [gcs.KeySize]byte
 	// Require nonempty, ordered members within declared bounds.
 	if maxGroupSize <= 1 {
 		return key, fmt.Errorf("experimental group-size must be > 1")
 	}
-	if len(group.Blocks) == 0 {
+	if len(members) == 0 {
 		return key, fmt.Errorf("group must be nonempty")
 	}
-	if group.StartHeight < 0 || group.EndHeight < group.StartHeight {
-		return key, fmt.Errorf("invalid group bounds %d-%d", group.StartHeight, group.EndHeight)
+	if startHeight < 0 || endHeight < startHeight {
+		return key, fmt.Errorf("invalid group bounds %d-%d", startHeight, endHeight)
 	}
-	if group.Blocks[0].Height != group.StartHeight || group.Blocks[len(group.Blocks)-1].Height != group.EndHeight {
+	if members[0].Height != startHeight || members[len(members)-1].Height != endHeight {
 		return key, fmt.Errorf("group bounds disagree with first/last members")
 	}
-	count := uint64(len(group.Blocks))
-	if count != uint64(group.EndHeight)-uint64(group.StartHeight)+1 {
+	count := uint64(len(members))
+	if count != uint64(endHeight)-uint64(startHeight)+1 {
 		return key, fmt.Errorf("group count disagrees with inclusive bounds")
 	}
-	if len(group.Blocks) > maxGroupSize {
+	if len(members) > maxGroupSize {
 		return key, fmt.Errorf("group count %d exceeds maximum %d", count, maxGroupSize)
 	}
 
@@ -207,12 +303,12 @@ func experimentalGroupKey(group BlockGroup, maxGroupSize int) ([gcs.KeySize]byte
 	message := []byte(groupDomainV1)
 	var metadata [32]byte
 	binary.LittleEndian.PutUint64(metadata[0:8], uint64(maxGroupSize))
-	binary.LittleEndian.PutUint64(metadata[8:16], uint64(group.StartHeight))
-	binary.LittleEndian.PutUint64(metadata[16:24], uint64(group.EndHeight))
+	binary.LittleEndian.PutUint64(metadata[8:16], uint64(startHeight))
+	binary.LittleEndian.PutUint64(metadata[16:24], uint64(endHeight))
 	binary.LittleEndian.PutUint64(metadata[24:32], count)
 	message = append(message, metadata[:]...)
-	for i, block := range group.Blocks {
-		if block.Height < group.StartHeight || block.Height > group.EndHeight || uint64(block.Height)-uint64(group.StartHeight) != uint64(i) {
+	for i, block := range members {
+		if block.Height < startHeight || block.Height > endHeight || uint64(block.Height)-uint64(startHeight) != uint64(i) {
 			return key, fmt.Errorf("group member %d: heights must be consecutive and ascending", i)
 		}
 		hash, err := hex.DecodeString(block.Hash)
@@ -241,6 +337,18 @@ func buildGroupedFilter(group BlockGroup, maxGroupSize int, elements [][]byte, p
 	if err != nil {
 		return nil, err
 	}
+	return buildGroupedFilterWithKey(key, elements, p, m)
+}
+
+func buildGroupedFilterFor(startHeight, endHeight int, members []blockID, maxGroupSize int, elements [][]byte, p uint8, m uint64) ([]byte, error) {
+	key, err := experimentalGroupKeyFor(startHeight, endHeight, members, maxGroupSize)
+	if err != nil {
+		return nil, err
+	}
+	return buildGroupedFilterWithKey(key, elements, p, m)
+}
+
+func buildGroupedFilterWithKey(key [gcs.KeySize]byte, elements [][]byte, p uint8, m uint64) ([]byte, error) {
 	filter, err := gcs.BuildGCSFilter(p, m, key, elements)
 	if err != nil {
 		return nil, fmt.Errorf("build experimental grouped GCS: %w", err)
@@ -326,17 +434,26 @@ func collectBlockBasicElements(block ExtractedBlock) (BasicElements, error) {
 }
 
 func collectGroupBasicElements(group BlockGroup) (BasicElements, error) {
-	// Union scripts, but retain source occurrence counts.
-	var result BasicElements
-	seen := make(map[string]bool)
+	parts := make([]BasicElements, 0, len(group.Blocks))
 	for _, block := range group.Blocks {
 		blockElements, err := collectBlockBasicElements(block)
 		if err != nil {
 			return BasicElements{}, fmt.Errorf("group blocks %d-%d: %w", group.StartHeight, group.EndHeight, err)
 		}
-		result.InputCount += blockElements.InputCount
-		result.OutputCount += blockElements.OutputCount
-		for _, script := range blockElements.Elements {
+		parts = append(parts, blockElements)
+	}
+	return unionBasicElements(parts), nil
+}
+
+// unionBasicElements merges per-block element sets in block order, keeping
+// the first occurrence of each script and summing the occurrence counts.
+func unionBasicElements(parts []BasicElements) BasicElements {
+	var result BasicElements
+	seen := make(map[string]bool)
+	for _, part := range parts {
+		result.InputCount += part.InputCount
+		result.OutputCount += part.OutputCount
+		for _, script := range part.Elements {
 			key := string(script)
 			if !seen[key] {
 				seen[key] = true
@@ -344,7 +461,15 @@ func collectGroupBasicElements(group BlockGroup) (BasicElements, error) {
 			}
 		}
 	}
-	return result, nil
+	return result
+}
+
+func compactGroupElements(group compactGroup) BasicElements {
+	parts := make([]BasicElements, len(group.Blocks))
+	for i, block := range group.Blocks {
+		parts[i] = block.Elements
+	}
+	return unionBasicElements(parts)
 }
 
 func groupBlocks(blocks []ExtractedBlock, groupSize int) []BlockGroup {
@@ -370,6 +495,7 @@ func extractBlock(block Block) ExtractedBlock {
 	extracted := ExtractedBlock{
 		Height:       block.Height,
 		Hash:         block.Hash,
+		Size:         block.Size,
 		Transactions: make([]ExtractedTransaction, len(block.Transactions)),
 	}
 	for txIndex, tx := range block.Transactions {
@@ -621,6 +747,11 @@ func loadBlock(cacheDir string, height int, hash string, refresh bool, fetch fun
 	if block.Height != height || block.Hash != hash {
 		return loadedBlock{}, fmt.Errorf("fetched block %d/%s, expected %d/%s", block.Height, block.Hash, height, hash)
 	}
+	// New cache files must always record the block size; pruned blocks
+	// cannot be fetched again later to fill it in.
+	if block.Size <= 0 {
+		return loadedBlock{}, fmt.Errorf("fetched block %d has no valid size (%d); not writing it to the cache", height, block.Size)
+	}
 	path, err = writeCachedBlock(cacheDir, block)
 	if err != nil {
 		return loadedBlock{}, fmt.Errorf("write cache: %w", err)
@@ -676,10 +807,80 @@ func main() {
 		log.Fatal("invalid RPC cookie: expected username:password")
 	}
 	client := http.Client{Timeout: 10 * time.Second}
-	var blocks []ExtractedBlock
-	fromCache, viaRPC := 0, 0
-	loadStart := time.Now()
+	verificationFailed := false
+	// processGroup is the former per-group loop body; continue became return.
+	processGroup := func(index int, group compactGroup) {
+		elements := compactGroupElements(group)
+		fmt.Printf("Group %d: blocks %d-%d\n", index, group.StartHeight, group.EndHeight)
+		fmt.Printf("  input elements: %d (eligible occurrences)\n", elements.InputCount)
+		fmt.Printf("  output elements: %d (eligible occurrences)\n", elements.OutputCount)
+		var filter []byte
+		var err error
+		if *groupSize > 1 {
+			// Even one-block partial groups remain experimental.
+			filter, err = buildGroupedFilterFor(group.StartHeight, group.EndHeight, group.ids(), *groupSize, elements.Elements, bip158P, bip158M)
+			if err != nil {
+				log.Fatalf("group %d: CONSTRUCTION FAILURE: %v", index, err)
+			}
+			fmt.Printf("  unique elements: %d\n", len(elements.Elements))
+			fmt.Printf("  serialized filter bytes: %d\n", len(filter))
+			fmt.Println("  construction: experimental grouped GCS v1")
+		} else {
+			fmt.Printf("  total elements: %d (unique scripts)\n", len(elements.Elements))
+			// N=1 preserves the Core-compatible BIP158 baseline, built from
+			// the elements already collected for this block.
+			filter, err = buildBasicFilterFromElements(group.Blocks[0].Hash, elements.Elements)
+			if err != nil {
+				log.Fatalf("block %d: CONSTRUCTION FAILURE: %v", group.StartHeight, err)
+			}
+		}
+		if len(queries) > 0 {
+			// Query keys follow requested N, including partial groups.
+			var key [gcs.KeySize]byte
+			if *groupSize == 1 {
+				key, err = basicFilterKey(group.Blocks[0].Hash)
+			} else {
+				key, err = experimentalGroupKeyFor(group.StartHeight, group.EndHeight, group.ids(), *groupSize)
+			}
+			if err != nil {
+				log.Fatalf("group %d: CONSTRUCTION FAILURE: %v", index, err)
+			}
+			results, err := matchQueries(filter, key, queries, bip158P, bip158M)
+			if err != nil {
+				log.Fatalf("group %d: QUERY FAILURE: %v", index, err)
+			}
+			for i, matched := range results {
+				status := "NO MATCH (absent from filter element set)"
+				if matched {
+					status = "MATCH (possibly present)"
+				}
+				fmt.Printf("  query %x: %s\n", queries[i], status)
+			}
+		}
+		// Core has no reference for our grouped construction.
+		if *groupSize > 1 {
+			return
+		}
+		block := group.Blocks[0]
+		reference, err := getBasicFilter(&client, username, password, block.Hash)
+		if err != nil {
+			fmt.Printf("block %d: REFERENCE UNAVAILABLE: %v\n", block.Height, err)
+			verificationFailed = true
+			return
+		}
+		if !bytes.Equal(filter, reference) {
+			fmt.Printf("block %d: MISMATCH (ours: %x, Core: %x)\n", block.Height, filter, reference)
+			verificationFailed = true
+			return
+		}
+		fmt.Printf("block %d: MATCH\n", block.Height)
+	}
+
+	acc := groupAccumulator{size: *groupSize, end: *end}
+	groupIndex, loadedCount, fromCache, viaRPC := 0, 0, 0, 0
+	var loadTime time.Duration
 	for height := *start; height <= *end; height++ {
+		blockStart := time.Now()
 		hash, err := getBlockHash(&client, username, password, height)
 		if err != nil {
 			log.Fatalf("load block %d: %v", height, err)
@@ -706,85 +907,29 @@ func main() {
 			}
 			fmt.Printf("block %d: RPC -> %s\n", height, loaded.Path)
 		}
-		blocks = append(blocks, loaded.Block)
+		loadedCount++
+		loadTime += time.Since(blockStart)
+		// Keep only identity, size, transaction count and elements; the
+		// transactions themselves are not retained past this point.
+		compact, err := compactBlockOf(loaded.Block)
+		if err != nil {
+			groupStart, groupEnd := acc.bounds(height)
+			err = fmt.Errorf("group blocks %d-%d: %w", groupStart, groupEnd, err)
+			if *groupSize == 1 {
+				log.Fatalf("block %d: CONSTRUCTION FAILURE: %v", groupStart, err)
+			}
+			log.Fatalf("group %d: CONSTRUCTION FAILURE: %v", groupIndex, err)
+		}
+		if group, ready := acc.add(compact); ready {
+			processGroup(groupIndex, group)
+			groupIndex++
+		}
 		if height == *end {
 			break
 		}
 	}
 	fmt.Printf("Block loading: %d blocks (%d from cache, %d via RPC) in %s\n",
-		len(blocks), fromCache, viaRPC, time.Since(loadStart).Round(time.Millisecond))
-	groups := groupBlocks(blocks, *groupSize)
-	verificationFailed := false
-	for index, group := range groups {
-		elements, err := collectGroupBasicElements(group)
-		if err != nil {
-			if *groupSize == 1 {
-				log.Fatalf("block %d: CONSTRUCTION FAILURE: %v", group.StartHeight, err)
-			}
-			log.Fatalf("group %d: CONSTRUCTION FAILURE: %v", index, err)
-		}
-		fmt.Printf("Group %d: blocks %d-%d\n", index, group.StartHeight, group.EndHeight)
-		fmt.Printf("  input elements: %d (eligible occurrences)\n", elements.InputCount)
-		fmt.Printf("  output elements: %d (eligible occurrences)\n", elements.OutputCount)
-		var filter []byte
-		if *groupSize > 1 {
-			// Even one-block partial groups remain experimental.
-			filter, err = buildGroupedFilter(group, *groupSize, elements.Elements, bip158P, bip158M)
-			if err != nil {
-				log.Fatalf("group %d: CONSTRUCTION FAILURE: %v", index, err)
-			}
-			fmt.Printf("  unique elements: %d\n", len(elements.Elements))
-			fmt.Printf("  serialized filter bytes: %d\n", len(filter))
-			fmt.Println("  construction: experimental grouped GCS v1")
-		} else {
-			fmt.Printf("  total elements: %d (unique scripts)\n", len(elements.Elements))
-			// N=1 preserves the Core-compatible BIP158 baseline.
-			filter, err = buildBasicFilter(group.Blocks[0])
-			if err != nil {
-				log.Fatalf("block %d: CONSTRUCTION FAILURE: %v", group.StartHeight, err)
-			}
-		}
-		if len(queries) > 0 {
-			// Query keys follow requested N, including partial groups.
-			var key [gcs.KeySize]byte
-			if *groupSize == 1 {
-				key, err = basicFilterKey(group.Blocks[0].Hash)
-			} else {
-				key, err = experimentalGroupKey(group, *groupSize)
-			}
-			if err != nil {
-				log.Fatalf("group %d: CONSTRUCTION FAILURE: %v", index, err)
-			}
-			results, err := matchQueries(filter, key, queries, bip158P, bip158M)
-			if err != nil {
-				log.Fatalf("group %d: QUERY FAILURE: %v", index, err)
-			}
-			for i, matched := range results {
-				status := "NO MATCH (absent from filter element set)"
-				if matched {
-					status = "MATCH (possibly present)"
-				}
-				fmt.Printf("  query %x: %s\n", queries[i], status)
-			}
-		}
-		// Core has no reference for our grouped construction.
-		if *groupSize > 1 {
-			continue
-		}
-		block := group.Blocks[0]
-		reference, err := getBasicFilter(&client, username, password, block.Hash)
-		if err != nil {
-			fmt.Printf("block %d: REFERENCE UNAVAILABLE: %v\n", block.Height, err)
-			verificationFailed = true
-			continue
-		}
-		if !bytes.Equal(filter, reference) {
-			fmt.Printf("block %d: MISMATCH (ours: %x, Core: %x)\n", block.Height, filter, reference)
-			verificationFailed = true
-			continue
-		}
-		fmt.Printf("block %d: MATCH\n", block.Height)
-	}
+		loadedCount, fromCache, viaRPC, loadTime.Round(time.Millisecond))
 	if verificationFailed {
 		log.Fatal("reference verification failed: one or more references unavailable or mismatched")
 	}

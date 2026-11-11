@@ -11,6 +11,8 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/btcsuite/btcd/btcutil/gcs"
 )
 
 func TestDecodeQueryHex(t *testing.T) {
@@ -483,6 +485,7 @@ func cacheFixtureBlock(height int, hash string) ExtractedBlock {
 	return ExtractedBlock{
 		Height: height,
 		Hash:   hash,
+		Size:   1234,
 		Transactions: []ExtractedTransaction{
 			{
 				TXID:    strings.Repeat("01", 32),
@@ -548,6 +551,9 @@ func TestCachedBlockRoundTrip(t *testing.T) {
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("round trip mismatch:\n got %+v\nwant %+v", got, want)
+	}
+	if got.Size != 1234 {
+		t.Errorf("Size = %d after round trip, want 1234", got.Size)
 	}
 	coinbase := got.Transactions[0].Inputs[0]
 	if coinbase.PreviousTXID != nil || coinbase.PreviousVout != nil || coinbase.Prevout != nil {
@@ -706,5 +712,235 @@ func TestLoadBlockCorruptFileIsNotRefetched(t *testing.T) {
 	}
 	if calls != 0 {
 		t.Fatalf("fetch called %d times; corrupt files must not be silently refetched", calls)
+	}
+}
+
+func TestExtractBlockCopiesSize(t *testing.T) {
+	coinbase := "04ffff001d"
+	block := Block{Hash: cacheHashA, Height: 5, Size: 1234, Transactions: []Transaction{{
+		TXID:    strings.Repeat("01", 32),
+		Inputs:  []Input{{Coinbase: &coinbase}},
+		Outputs: []Output{{Index: 0}},
+	}}}
+	if got := extractBlock(block).Size; got != 1234 {
+		t.Fatalf("extractBlock Size = %d, want 1234", got)
+	}
+}
+
+// writeOldFormatCache writes a cache file as produced before the size field existed.
+func writeOldFormatCache(t *testing.T, dir string, block ExtractedBlock) string {
+	t.Helper()
+	data, err := json.Marshal(block)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		t.Fatal(err)
+	}
+	delete(fields, "size")
+	if data, err = json.Marshal(fields); err != nil {
+		t.Fatal(err)
+	}
+	path := cachePath(dir, block.Height)
+	if err := os.WriteFile(path, gzipBytes(t, data), 0644); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestReadOldCacheWithoutSize(t *testing.T) {
+	want := cacheFixtureBlock(5, cacheHashA)
+	want.Size = 0
+	path := writeOldFormatCache(t, t.TempDir(), want)
+	got, found, err := readCachedBlock(path, 5)
+	if err != nil || !found {
+		t.Fatalf("readCachedBlock = found %v, err %v", found, err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("old-format read mismatch:\n got %+v\nwant %+v", got, want)
+	}
+}
+
+func TestLoadBlockReusesOldCacheWithoutSize(t *testing.T) {
+	dir := t.TempDir()
+	old := cacheFixtureBlock(5, cacheHashA)
+	old.Size = 0
+	writeOldFormatCache(t, dir, old)
+	calls := 0
+	loaded, err := loadBlock(dir, 5, cacheHashA, false, fakeFetch(5, &calls))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if calls != 0 || !loaded.FromCache || loaded.Block.Size != 0 {
+		t.Fatalf("calls %d, loaded %+v; want cache hit with unknown size and no refetch", calls, loaded)
+	}
+}
+
+func TestLoadBlockRejectsFetchedBlockWithoutSize(t *testing.T) {
+	dir := t.TempDir()
+	fetch := func(hash string) (ExtractedBlock, error) {
+		block := cacheFixtureBlock(5, hash)
+		block.Size = 0
+		return block, nil
+	}
+	_, err := loadBlock(dir, 5, cacheHashA, false, fetch)
+	if err == nil || !strings.Contains(err.Error(), "block 5") {
+		t.Fatalf("err = %v; want error naming block 5", err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("cache directory entries = %v; nothing may be written without a size", entries)
+	}
+}
+
+// streamFixtureBlocks: five consecutive blocks whose scripts repeat within and
+// across blocks (and include an OP_RETURN output), so group unions matter.
+func streamFixtureBlocks() []ExtractedBlock {
+	p2wpkh := "0014" + strings.Repeat("11", 20)
+	outputsPerBlock := [][]string{
+		{"51", "52", p2wpkh},
+		{"52", "53"},
+		{p2wpkh, "54", "6a01ff"},
+		{"55", "51"},
+		{"56"},
+	}
+	var blocks []ExtractedBlock
+	for i, scripts := range outputsPerBlock {
+		previousTXID := strings.Repeat("cd", 32)
+		previousVout := i
+		var outputs []ExtractedOutput
+		for j, script := range scripts {
+			outputs = append(outputs, ExtractedOutput{Index: j, ScriptPubKeyHex: script})
+		}
+		blocks = append(blocks, ExtractedBlock{
+			Height: 170 + i,
+			Hash:   strings.Repeat(hex.EncodeToString([]byte{byte(i + 1)}), 32),
+			Size:   1000 + i,
+			Transactions: []ExtractedTransaction{
+				{TXID: strings.Repeat("01", 32), Inputs: []ExtractedInput{{Index: 0, Coinbase: true}}, Outputs: outputs},
+				{
+					TXID: strings.Repeat("02", 32),
+					Inputs: []ExtractedInput{{Index: 0, PreviousTXID: &previousTXID, PreviousVout: &previousVout,
+						Prevout: &ExtractedScript{Hex: scripts[0]}}},
+					Outputs: []ExtractedOutput{{Index: 0, ScriptPubKeyHex: "57"}},
+				},
+			},
+		})
+	}
+	return blocks
+}
+
+func TestCompactBlockOf(t *testing.T) {
+	block := streamFixtureBlocks()[2]
+	got, err := compactBlockOf(block)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := collectBlockBasicElements(block)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Height != 172 || got.Hash != block.Hash || got.Size != 1002 || got.TxCount != 2 {
+		t.Fatalf("compact identity = %d/%s size %d txs %d", got.Height, got.Hash, got.Size, got.TxCount)
+	}
+	if !reflect.DeepEqual(got.Elements, want) {
+		t.Fatalf("compact elements = %+v, want %+v", got.Elements, want)
+	}
+}
+
+func TestStreamingGroupsMatchBatch(t *testing.T) {
+	blocks := streamFixtureBlocks()
+	end := blocks[len(blocks)-1].Height
+	for _, tt := range []struct {
+		name      string
+		n         int
+		lastCount int
+	}{{"N=1", 1, 1}, {"N=2", 2, 1}, {"N=3", 3, 2}} {
+		t.Run(tt.name, func(t *testing.T) {
+			batch := groupBlocks(blocks, tt.n)
+			acc := groupAccumulator{size: tt.n, end: end}
+			var streamed []compactGroup
+			for _, block := range blocks {
+				compact, err := compactBlockOf(block)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if group, ready := acc.add(compact); ready {
+					streamed = append(streamed, group)
+				}
+			}
+			if len(acc.blocks) != 0 {
+				t.Fatalf("%d blocks left unreleased", len(acc.blocks))
+			}
+			if len(streamed) != len(batch) {
+				t.Fatalf("%d streamed groups, want %d", len(streamed), len(batch))
+			}
+			if got := len(streamed[len(streamed)-1].Blocks); got != tt.lastCount {
+				t.Fatalf("final group has %d blocks, want %d", got, tt.lastCount)
+			}
+			for i, old := range batch {
+				got := streamed[i]
+				if got.StartHeight != old.StartHeight || got.EndHeight != old.EndHeight || len(got.Blocks) != len(old.Blocks) {
+					t.Fatalf("group %d = %d-%d (%d blocks), want %d-%d (%d)", i, got.StartHeight, got.EndHeight, len(got.Blocks), old.StartHeight, old.EndHeight, len(old.Blocks))
+				}
+				for j := range old.Blocks {
+					if got.Blocks[j].Height != old.Blocks[j].Height || got.Blocks[j].Hash != old.Blocks[j].Hash {
+						t.Fatalf("group %d member %d differs", i, j)
+					}
+				}
+				wantElements, err := collectGroupBasicElements(old)
+				if err != nil {
+					t.Fatal(err)
+				}
+				gotElements := compactGroupElements(got)
+				if !reflect.DeepEqual(gotElements, wantElements) {
+					t.Fatalf("group %d elements = %+v, want %+v", i, gotElements, wantElements)
+				}
+				var wantFilter, gotFilter []byte
+				var wantKey, gotKey [gcs.KeySize]byte
+				var err1, err2, err3, err4 error
+				if tt.n == 1 {
+					wantFilter, err1 = buildBasicFilter(old.Blocks[0])
+					gotFilter, err2 = buildBasicFilterFromElements(got.Blocks[0].Hash, gotElements.Elements)
+					wantKey, err3 = basicFilterKey(old.Blocks[0].Hash)
+					gotKey, err4 = basicFilterKey(got.Blocks[0].Hash)
+				} else {
+					wantFilter, err1 = buildGroupedFilter(old, tt.n, wantElements.Elements, bip158P, bip158M)
+					gotFilter, err2 = buildGroupedFilterFor(got.StartHeight, got.EndHeight, got.ids(), tt.n, gotElements.Elements, bip158P, bip158M)
+					wantKey, err3 = experimentalGroupKey(old, tt.n)
+					gotKey, err4 = experimentalGroupKeyFor(got.StartHeight, got.EndHeight, got.ids(), tt.n)
+				}
+				for _, err := range []error{err1, err2, err3, err4} {
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+				if !bytes.Equal(gotFilter, wantFilter) {
+					t.Fatalf("group %d filter = %x, want %x", i, gotFilter, wantFilter)
+				}
+				if gotKey != wantKey {
+					t.Fatalf("group %d key = %x, want %x", i, gotKey, wantKey)
+				}
+			}
+		})
+	}
+}
+
+func TestGroupAccumulatorBoundsMatchBatchGroups(t *testing.T) {
+	acc := groupAccumulator{size: 3, end: 174}
+	if start, last := acc.bounds(170); start != 170 || last != 172 {
+		t.Fatalf("bounds(170) = %d-%d, want 170-172", start, last)
+	}
+	acc.add(compactBlock{Height: 170})
+	if start, last := acc.bounds(171); start != 170 || last != 172 {
+		t.Fatalf("bounds(171) = %d-%d, want 170-172", start, last)
+	}
+	acc = groupAccumulator{size: 3, end: 174}
+	if start, last := acc.bounds(173); start != 173 || last != 174 {
+		t.Fatalf("bounds(173) = %d-%d, want 173-174 (partial final group)", start, last)
 	}
 }
