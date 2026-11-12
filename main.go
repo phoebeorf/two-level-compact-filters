@@ -14,6 +14,7 @@ import (
 	"io"
 	"io/fs"
 	"log"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -812,19 +813,23 @@ type groupCSV struct {
 	writer *csv.Writer
 }
 
-// createGroupCSV creates a new CSV file and writes its header. An existing
-// file is never overwritten.
-func createGroupCSV(path string) (*groupCSV, error) {
+// createCSV creates a new CSV file and writes its header. An existing file
+// is never overwritten.
+func createCSV(path string, header []string) (*groupCSV, error) {
 	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0644)
 	if err != nil {
 		return nil, fmt.Errorf("create CSV %s: %w", path, err)
 	}
 	c := &groupCSV{file: file, writer: csv.NewWriter(file)}
-	if err := c.writer.Write(csvHeader); err != nil {
+	if err := c.writer.Write(header); err != nil {
 		file.Close()
 		return nil, fmt.Errorf("write CSV header %s: %w", path, err)
 	}
 	return c, nil
+}
+
+func createGroupCSV(path string) (*groupCSV, error) {
+	return createCSV(path, csvHeader)
 }
 
 func (c *groupCSV) write(row []string) error {
@@ -859,6 +864,290 @@ func csvRow(groupSize int, p uint8, m uint64, index int, group compactGroup, ele
 	}, unsized
 }
 
+// querySet is one client profile: a named set of distinct script elements.
+type querySet struct {
+	Name     string
+	Elements [][]byte
+}
+
+// parseQuerySets reads a JSON array of {"name", "elements"} objects. Duplicate
+// elements within a set are removed in first-occurrence order; an empty set,
+// invalid hex, or an empty or repeated name is an error.
+func parseQuerySets(data []byte) ([]querySet, error) {
+	var raw []struct {
+		Name     string   `json:"name"`
+		Elements []string `json:"elements"`
+	}
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&raw); err != nil {
+		return nil, fmt.Errorf("decode query sets: %w", err)
+	}
+	if _, err := decoder.Token(); err != io.EOF {
+		return nil, fmt.Errorf("decode query sets: unexpected data after the JSON array")
+	}
+	if len(raw) == 0 {
+		return nil, fmt.Errorf("query sets file contains no sets")
+	}
+	names := make(map[string]bool)
+	sets := make([]querySet, 0, len(raw))
+	for i, entry := range raw {
+		if entry.Name == "" {
+			return nil, fmt.Errorf("query set %d has an empty name", i)
+		}
+		if names[entry.Name] {
+			return nil, fmt.Errorf("query set name %q appears more than once", entry.Name)
+		}
+		names[entry.Name] = true
+		if len(entry.Elements) == 0 {
+			return nil, fmt.Errorf("query set %q is empty", entry.Name)
+		}
+		set := querySet{Name: entry.Name}
+		seen := make(map[string]bool)
+		for j, value := range entry.Elements {
+			element, err := decodeQueryHex(value)
+			if err != nil {
+				return nil, fmt.Errorf("query set %q element %d: %w", entry.Name, j, err)
+			}
+			if !seen[string(element)] {
+				seen[string(element)] = true
+				set.Elements = append(set.Elements, element)
+			}
+		}
+		sets = append(sets, set)
+	}
+	return sets, nil
+}
+
+// buildElementIndex maps each queried script to the query sets containing it,
+// so ground truth needs one lookup per block element, not one per set.
+func buildElementIndex(sets []querySet) map[string][]int {
+	index := make(map[string][]int)
+	for i, set := range sets {
+		for _, element := range set.Elements {
+			index[string(element)] = append(index[string(element)], i)
+		}
+	}
+	return index
+}
+
+// relevantSets reports, from a block's exact element set, which query sets
+// have at least one element in the block.
+func relevantSets(index map[string][]int, elements [][]byte, setCount int) []bool {
+	relevant := make([]bool, setCount)
+	for _, element := range elements {
+		for _, i := range index[string(element)] {
+			relevant[i] = true
+		}
+	}
+	return relevant
+}
+
+// filterMatchAny applies a whole query set to one filter with gcs MatchAny,
+// except where MatchAny would choose HashMatchAny for a filter whose value
+// range N*M exceeds 32 bits: HashMatchAny truncates values to 32 bits there,
+// which can add false positives, so ZipMatchAny is used instead.
+func filterMatchAny(filter *gcs.Filter, m uint64, key [gcs.KeySize]byte, set [][]byte) (bool, error) {
+	n := uint64(filter.N())
+	if len(set) >= int(filter.N()/2) && m > 0 && n > math.MaxUint32/m {
+		return filter.ZipMatchAny(key, set)
+	}
+	return filter.MatchAny(key, set)
+}
+
+// blockOutcome is one block's filter result and ground truth for one query set.
+type blockOutcome struct {
+	Height      int
+	Size        int
+	FilterBytes int
+	Candidate   bool // block filter matched; ignored when level 2 did not run
+	Relevant    bool // ground truth from the exact element set
+}
+
+// setStats accumulates the Section 4.6 quantities for one query set.
+type setStats struct {
+	Name                                 string
+	W                                    int
+	B, G, GPlus, QG, QB                  int
+	CGroup, CLevel2, CFilterBaseline     int64
+	RelevantGroups, FPG                  int
+	RelevantBlocks, CandidateBlocks, FPB int
+	CBlocksTrue, CBlocksFalse            int64
+	QueryLevel1, QueryLevel2             time.Duration
+}
+
+// addGroup classifies one group's results for this set. grouped is false for
+// the N=1 baseline, where every block filter is queried directly. Correct
+// filters have no false negatives, so a relevant block that is not a
+// candidate, or a relevant group whose filter did not match, is an error.
+func (s *setStats) addGroup(grouped bool, groupFilterBytes int, groupPositive bool, blocks []blockOutcome) error {
+	level2 := !grouped || groupPositive
+	relevantGroup := false
+	var blockFilterBytes int64
+	for _, block := range blocks {
+		blockFilterBytes += int64(block.FilterBytes)
+		if block.Relevant {
+			relevantGroup = true
+		}
+	}
+	s.B += len(blocks)
+	s.CFilterBaseline += blockFilterBytes
+	if grouped {
+		s.G++
+		s.QG++
+		s.CGroup += int64(groupFilterBytes)
+		if relevantGroup {
+			s.RelevantGroups++
+		}
+		if groupPositive {
+			s.GPlus++
+			if !relevantGroup {
+				s.FPG++
+			}
+		} else if relevantGroup {
+			return fmt.Errorf("query set %q: group %d-%d contains a relevant block but its group filter did not match",
+				s.Name, blocks[0].Height, blocks[len(blocks)-1].Height)
+		}
+	}
+	if level2 {
+		s.QB += len(blocks)
+		s.CLevel2 += blockFilterBytes
+	}
+	for _, block := range blocks {
+		candidate := level2 && block.Candidate
+		if block.Relevant {
+			s.RelevantBlocks++
+			if !candidate {
+				return fmt.Errorf("query set %q: block %d is relevant but was not a candidate", s.Name, block.Height)
+			}
+		}
+		if !candidate {
+			continue
+		}
+		if block.Size <= 0 {
+			return fmt.Errorf("query set %q: candidate block %d has no recorded size", s.Name, block.Height)
+		}
+		s.CandidateBlocks++
+		if block.Relevant {
+			s.CBlocksTrue += int64(block.Size)
+		} else {
+			s.FPB++
+			s.CBlocksFalse += int64(block.Size)
+		}
+	}
+	return nil
+}
+
+var resultsHeader = []string{"group_size", "p", "m", "start_height", "end_height", "set_name", "w",
+	"B", "G", "G_plus", "r_G", "Q_G", "Q_B", "C_group", "C_level2", "C_filter", "C_filter_baseline",
+	"relevant_groups", "FP_G", "relevant_blocks", "candidate_blocks", "FP_B",
+	"C_blocks_true", "C_blocks_false", "C_comm", "query_ns_level1", "query_ns_level2"}
+
+// row returns this set's results CSV fields; r_G is empty when there are no groups (N=1).
+func (s *setStats) row(groupSize int, p uint8, m uint64, start, end int) []string {
+	rG := ""
+	if s.G > 0 {
+		rG = strconv.FormatFloat(float64(s.GPlus)/float64(s.G), 'g', -1, 64)
+	}
+	cFilter := s.CGroup + s.CLevel2
+	cComm := cFilter + s.CBlocksTrue + s.CBlocksFalse
+	i := strconv.Itoa
+	i64 := func(v int64) string { return strconv.FormatInt(v, 10) }
+	return []string{i(groupSize), i(int(p)), strconv.FormatUint(m, 10), i(start), i(end), s.Name, i(s.W),
+		i(s.B), i(s.G), i(s.GPlus), rG, i(s.QG), i(s.QB), i64(s.CGroup), i64(s.CLevel2), i64(cFilter),
+		i64(s.CFilterBaseline), i(s.RelevantGroups), i(s.FPG), i(s.RelevantBlocks), i(s.CandidateBlocks),
+		i(s.FPB), i64(s.CBlocksTrue), i64(s.CBlocksFalse), i64(cComm),
+		i64(s.QueryLevel1.Nanoseconds()), i64(s.QueryLevel2.Nanoseconds())}
+}
+
+type queryTimers struct {
+	BlockBuild time.Duration // BIP158 block filters built for level 2 (N>1 only)
+	Level1     time.Duration
+	Level2     time.Duration
+}
+
+// evaluateGroupSets applies every query set to one group. groupFilter is the
+// group's top-level filter (for N=1, the block's BIP158 filter). For N>1 the
+// BIP158 filter of every block is built here, whether or not a set reaches
+// level 2, for S_B(b). Ground truth comes from the exact block element sets.
+// Only the MatchAny calls are timed.
+func evaluateGroupSets(group compactGroup, groupSize int, p uint8, m uint64, groupFilter []byte,
+	sets []querySet, index map[string][]int, stats []setStats, timers *queryTimers) error {
+	grouped := groupSize > 1
+	blockFilters := make([]*gcs.Filter, len(group.Blocks))
+	blockKeys := make([][gcs.KeySize]byte, len(group.Blocks))
+	blockBytes := make([]int, len(group.Blocks))
+	relevant := make([][]bool, len(group.Blocks))
+	for i, block := range group.Blocks {
+		serialized := groupFilter
+		if grouped {
+			start := time.Now()
+			var err error
+			serialized, err = buildBasicFilterFromElements(block.Hash, block.Elements.Elements)
+			timers.BlockBuild += time.Since(start)
+			if err != nil {
+				return fmt.Errorf("block %d: build BIP158 filter: %w", block.Height, err)
+			}
+		}
+		filter, err := gcs.FromNBytes(bip158P, bip158M, serialized)
+		if err != nil {
+			return fmt.Errorf("block %d: decode BIP158 filter: %w", block.Height, err)
+		}
+		key, err := basicFilterKey(block.Hash)
+		if err != nil {
+			return fmt.Errorf("block %d: %w", block.Height, err)
+		}
+		blockFilters[i], blockKeys[i], blockBytes[i] = filter, key, len(serialized)
+		relevant[i] = relevantSets(index, block.Elements.Elements, len(sets))
+	}
+	var topFilter *gcs.Filter
+	var topKey [gcs.KeySize]byte
+	if grouped {
+		var err error
+		if topFilter, err = gcs.FromNBytes(p, m, groupFilter); err != nil {
+			return fmt.Errorf("decode group filter: %w", err)
+		}
+		if topKey, err = experimentalGroupKeyFor(group.StartHeight, group.EndHeight, group.ids(), groupSize); err != nil {
+			return err
+		}
+	}
+	outcomes := make([]blockOutcome, len(group.Blocks))
+	for s, set := range sets {
+		positive := false
+		if grouped {
+			start := time.Now()
+			var err error
+			positive, err = filterMatchAny(topFilter, m, topKey, set.Elements)
+			elapsed := time.Since(start)
+			timers.Level1 += elapsed
+			stats[s].QueryLevel1 += elapsed
+			if err != nil {
+				return fmt.Errorf("query set %q: group filter: %w", set.Name, err)
+			}
+		}
+		for i, block := range group.Blocks {
+			outcomes[i] = blockOutcome{Height: block.Height, Size: block.Size, FilterBytes: blockBytes[i], Relevant: relevant[i][s]}
+			if grouped && !positive {
+				continue
+			}
+			// No early termination: every block of a positive group is queried.
+			start := time.Now()
+			candidate, err := filterMatchAny(blockFilters[i], bip158M, blockKeys[i], set.Elements)
+			elapsed := time.Since(start)
+			timers.Level2 += elapsed
+			stats[s].QueryLevel2 += elapsed
+			if err != nil {
+				return fmt.Errorf("query set %q: block %d filter: %w", set.Name, block.Height, err)
+			}
+			outcomes[i].Candidate = candidate
+		}
+		if err := stats[s].addGroup(grouped, len(groupFilter), positive, outcomes); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func main() {
 	start := flag.Int("start", 170, "First block height (inclusive)")
 	end := flag.Int("end", 170, "Last block height (inclusive)")
@@ -869,6 +1158,8 @@ func main() {
 	groupP := flag.Int("group-p", bip158P, "Golomb-Rice parameter P for group filters (N>1 only)")
 	groupM := flag.Uint64("group-m", bip158M, "False-positive parameter M for group filters (N>1 only)")
 	csvPath := flag.String("csv", "", "Write one CSV row per group to this new file")
+	querySetsPath := flag.String("query-sets", "", "JSON file of named query sets (client profiles) for two-level evaluation")
+	resultsPath := flag.String("results-csv", "", "Write one CSV row per query set to this new file (needs -query-sets)")
 	var queries [][]byte
 	flag.Func("query", "Script hex to query (repeatable)", func(value string) error {
 		query, err := decodeQueryHex(value)
@@ -907,9 +1198,38 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	if *querySetsPath != "" && len(queries) > 0 {
+		log.Fatal("-query-sets cannot be combined with -query")
+	}
+	if *resultsPath != "" && *querySetsPath == "" {
+		log.Fatal("-results-csv needs -query-sets")
+	}
+	var sets []querySet
+	var elementIndex map[string][]int
+	var setResults []setStats
+	if *querySetsPath != "" {
+		data, err := os.ReadFile(*querySetsPath)
+		if err != nil {
+			log.Fatal(err)
+		}
+		if sets, err = parseQuerySets(data); err != nil {
+			log.Fatal(err)
+		}
+		elementIndex = buildElementIndex(sets)
+		setResults = make([]setStats, len(sets))
+		for i, set := range sets {
+			setResults[i].Name, setResults[i].W = set.Name, len(set.Elements)
+		}
+	}
 	var table *groupCSV
 	if *csvPath != "" {
 		if table, err = createGroupCSV(*csvPath); err != nil {
+			log.Fatal(err)
+		}
+	}
+	var resultsTable *groupCSV
+	if *resultsPath != "" {
+		if resultsTable, err = createCSV(*resultsPath, resultsHeader); err != nil {
 			log.Fatal(err)
 		}
 	}
@@ -942,6 +1262,7 @@ func main() {
 	}
 	verificationFailed := false
 	var buildTime time.Duration
+	var timers queryTimers
 	builtCount, unsizedBlocks := 0, 0
 	// processGroup is the former per-group loop body; continue became return.
 	processGroup := func(index int, group compactGroup) {
@@ -979,6 +1300,11 @@ func main() {
 			unsizedBlocks += unsized
 			if err := table.write(row); err != nil {
 				log.Fatalf("group %d: CSV FAILURE: %v", index, err)
+			}
+		}
+		if sets != nil {
+			if err := evaluateGroupSets(group, *groupSize, p, m, filter, sets, elementIndex, setResults, &timers); err != nil {
+				log.Fatalf("group %d: QUERY SET FAILURE: %v", index, err)
 			}
 		}
 		if len(queries) > 0 {
@@ -1099,6 +1425,31 @@ func main() {
 		}
 		if unsizedBlocks > 0 {
 			fmt.Printf("warning: %d blocks have no recorded size; block_bytes counts them as 0\n", unsizedBlocks)
+		}
+	}
+	if sets != nil {
+		groupBuild, blockBuild := buildTime, timers.BlockBuild
+		if *groupSize == 1 {
+			groupBuild, blockBuild = 0, buildTime
+		}
+		fmt.Printf("Query-set timing: group filter construction %s, block filter construction %s, level-1 queries %s, level-2 queries %s\n",
+			groupBuild.Round(time.Millisecond), blockBuild.Round(time.Millisecond),
+			timers.Level1.Round(time.Millisecond), timers.Level2.Round(time.Millisecond))
+		for i := range setResults {
+			s := &setResults[i]
+			fmt.Printf("set %s: w=%d relevant_blocks=%d candidate_blocks=%d FP_B=%d G_plus=%d FP_G=%d C_comm=%d\n",
+				s.Name, s.W, s.RelevantBlocks, s.CandidateBlocks, s.FPB, s.GPlus, s.FPG,
+				s.CGroup+s.CLevel2+s.CBlocksTrue+s.CBlocksFalse)
+			if resultsTable != nil {
+				if err := resultsTable.write(s.row(*groupSize, p, m, *start, *end)); err != nil {
+					log.Fatalf("results CSV: %v", err)
+				}
+			}
+		}
+		if resultsTable != nil {
+			if err := resultsTable.close(); err != nil {
+				log.Fatalf("close results CSV %s: %v", *resultsPath, err)
+			}
 		}
 	}
 	if verificationFailed {

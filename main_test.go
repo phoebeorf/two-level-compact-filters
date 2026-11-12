@@ -1116,3 +1116,247 @@ func TestGroupCSV(t *testing.T) {
 		t.Fatalf("unsized block: count %d, block_bytes %s", unsized, row[len(row)-1])
 	}
 }
+
+func mustQuerySet(t *testing.T, name string, hexes ...string) querySet {
+	t.Helper()
+	set := querySet{Name: name}
+	for _, value := range hexes {
+		element, err := hex.DecodeString(value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		set.Elements = append(set.Elements, element)
+	}
+	return set
+}
+
+// evaluateFixture runs the same per-group steps as main: grouping, top-level
+// filter construction, and evaluateGroupSets for every query set.
+func evaluateFixture(t *testing.T, blocks []ExtractedBlock, n int, sets []querySet) []setStats {
+	t.Helper()
+	p, m, err := filterParams(n, bip158P, bip158M, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	index := buildElementIndex(sets)
+	stats := make([]setStats, len(sets))
+	for i, set := range sets {
+		stats[i].Name, stats[i].W = set.Name, len(set.Elements)
+	}
+	acc := groupAccumulator{size: n, end: blocks[len(blocks)-1].Height}
+	var timers queryTimers
+	for _, block := range blocks {
+		compact, err := compactBlockOf(block)
+		if err != nil {
+			t.Fatal(err)
+		}
+		group, ready := acc.add(compact)
+		if !ready {
+			continue
+		}
+		filter, err := buildGroupFilter(group, n, compactGroupElements(group).Elements, p, m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := evaluateGroupSets(group, n, p, m, filter, sets, index, stats, &timers); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return stats
+}
+
+func TestParseQuerySets(t *testing.T) {
+	sets, err := parseQuerySets([]byte(`[{"name":"a","elements":["51","52","51","AB"]},{"name":"b","elements":["53"]}]`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []querySet{{Name: "a", Elements: [][]byte{{0x51}, {0x52}, {0xab}}}, {Name: "b", Elements: [][]byte{{0x53}}}}
+	if !reflect.DeepEqual(sets, want) {
+		t.Fatalf("sets = %+v, want %+v", sets, want)
+	}
+	for name, input := range map[string]string{
+		"bad hex":          `[{"name":"a","elements":["zz"]}]`,
+		"empty element":    `[{"name":"a","elements":[""]}]`,
+		"empty set":        `[{"name":"a","elements":[]}]`,
+		"missing elements": `[{"name":"a"}]`,
+		"duplicate name":   `[{"name":"a","elements":["51"]},{"name":"a","elements":["52"]}]`,
+		"empty name":       `[{"name":"","elements":["51"]}]`,
+		"no sets":          `[]`,
+		"unknown field":    `[{"name":"a","elements":["51"],"extra":1}]`,
+		"trailing data":    `[{"name":"a","elements":["51"]}] x`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := parseQuerySets([]byte(input)); err == nil {
+				t.Fatalf("accepted %s", input)
+			}
+		})
+	}
+}
+
+func TestQuerySetsTwoLevel(t *testing.T) {
+	blocks := streamFixtureBlocks()[:4] // heights 170-173; N=2 gives groups 170-171 and 172-173
+	sets := []querySet{
+		mustQuerySet(t, "in-172", "54"), // script "54" occurs only in block 172
+		mustQuerySet(t, "absent", "0014"+strings.Repeat("ab", 20), "0014"+strings.Repeat("cd", 20)),
+	}
+	stats := evaluateFixture(t, blocks, 2, sets)
+	var baseline int64
+	for _, block := range blocks {
+		filter, err := buildBasicFilter(block)
+		if err != nil {
+			t.Fatal(err)
+		}
+		baseline += int64(len(filter))
+	}
+	in := stats[0]
+	if in.B != 4 || in.G != 2 || in.QG != 2 || in.GPlus != 1 || in.RelevantGroups != 1 || in.FPG != 0 || in.QB != 2 {
+		t.Fatalf("in-172 group stats = %+v", in)
+	}
+	if in.RelevantBlocks != 1 || in.CandidateBlocks != 1 || in.FPB != 0 || in.CBlocksTrue != 1002 || in.CBlocksFalse != 0 {
+		t.Fatalf("in-172 block stats = %+v", in)
+	}
+	if in.CFilterBaseline != baseline {
+		t.Fatalf("C_filter_baseline = %d, want %d", in.CFilterBaseline, baseline)
+	}
+	absent := stats[1]
+	if absent.RelevantBlocks != 0 || absent.CBlocksTrue != 0 || absent.RelevantGroups != 0 {
+		t.Fatalf("absent stats = %+v", absent)
+	}
+}
+
+func TestSetStatsClassification(t *testing.T) {
+	s := setStats{Name: "x"}
+	steps := []struct {
+		positive bool
+		filter   int
+		blocks   []blockOutcome
+	}{
+		// Positive group without relevant blocks: one group FP and one block FP.
+		{true, 100, []blockOutcome{{Height: 10, Size: 1000, FilterBytes: 10, Candidate: true}, {Height: 11, Size: 2000, FilterBytes: 20}}},
+		// Positive group with one relevant candidate and one false candidate.
+		{true, 200, []blockOutcome{{Height: 12, Size: 3000, FilterBytes: 30, Candidate: true, Relevant: true}, {Height: 13, Size: 4000, FilterBytes: 40, Candidate: true}}},
+		// Negative group: level 2 does not run, so its candidate flag is ignored.
+		{false, 300, []blockOutcome{{Height: 14, Size: 5000, FilterBytes: 50, Candidate: true}}},
+	}
+	for _, step := range steps {
+		if err := s.addGroup(true, step.filter, step.positive, step.blocks); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want := setStats{Name: "x", B: 5, G: 3, GPlus: 2, QG: 3, QB: 4, CGroup: 600, CLevel2: 100, CFilterBaseline: 150,
+		RelevantGroups: 1, FPG: 1, RelevantBlocks: 1, CandidateBlocks: 3, FPB: 2, CBlocksTrue: 3000, CBlocksFalse: 5000}
+	if !reflect.DeepEqual(s, want) {
+		t.Fatalf("stats = %+v\nwant %+v", s, want)
+	}
+	row := s.row(2, bip158P, bip158M, 10, 14)
+	if row[10] != strconv.FormatFloat(2.0/3.0, 'g', -1, 64) || row[15] != "700" || row[24] != "8700" {
+		t.Fatalf("row r_G %s C_filter %s C_comm %s", row[10], row[15], row[24])
+	}
+}
+
+func TestSetStatsDetectsMissedRelevantBlocks(t *testing.T) {
+	cases := map[string]struct {
+		grouped, positive bool
+		block             blockOutcome
+		want              string
+	}{
+		"positive group, relevant not candidate": {true, true, blockOutcome{Height: 12, Size: 1, Relevant: true}, "block 12"},
+		"negative group with relevant block":     {true, false, blockOutcome{Height: 12, Size: 1, Relevant: true, Candidate: true}, "group 12-12"},
+		"N=1, relevant not candidate":            {false, false, blockOutcome{Height: 12, Size: 1, Relevant: true}, "block 12"},
+		"candidate without size":                 {false, false, blockOutcome{Height: 12, Candidate: true}, "block 12"},
+	}
+	for name, tt := range cases {
+		t.Run(name, func(t *testing.T) {
+			s := setStats{Name: "wallet"}
+			err := s.addGroup(tt.grouped, 10, tt.positive, []blockOutcome{tt.block})
+			if err == nil || !strings.Contains(err.Error(), tt.want) || !strings.Contains(err.Error(), `"wallet"`) {
+				t.Fatalf("err = %v; want error naming %s and the set", err, tt.want)
+			}
+		})
+	}
+}
+
+func TestQuerySetsBaselineN1(t *testing.T) {
+	blocks := streamFixtureBlocks()[:4]
+	stats := evaluateFixture(t, blocks, 1, []querySet{mustQuerySet(t, "in-172", "54")})
+	s := stats[0]
+	if s.G != 0 || s.GPlus != 0 || s.QG != 0 || s.CGroup != 0 || s.FPG != 0 || s.RelevantGroups != 0 {
+		t.Fatalf("N=1 group fields = %+v", s)
+	}
+	if s.QB != s.B || s.B != 4 || s.CLevel2 != s.CFilterBaseline {
+		t.Fatalf("N=1: Q_B %d B %d C_level2 %d baseline %d", s.QB, s.B, s.CLevel2, s.CFilterBaseline)
+	}
+	if row := s.row(1, bip158P, bip158M, 170, 173); row[10] != "" {
+		t.Fatalf("N=1 r_G = %q, want empty", row[10])
+	}
+}
+
+func TestQuerySetsGroundTruthIndependentOfN(t *testing.T) {
+	blocks := streamFixtureBlocks()
+	sets := []querySet{mustQuerySet(t, "mixed", "54", "56", "0014"+strings.Repeat("ab", 20))}
+	base := evaluateFixture(t, blocks, 1, sets)[0]
+	if base.RelevantBlocks != 2 || base.CBlocksTrue != 1002+1004 {
+		t.Fatalf("N=1 relevant %d bytes %d", base.RelevantBlocks, base.CBlocksTrue)
+	}
+	for _, n := range []int{2, 3} {
+		got := evaluateFixture(t, blocks, n, sets)[0]
+		if got.RelevantBlocks != base.RelevantBlocks || got.CBlocksTrue != base.CBlocksTrue || got.CFilterBaseline != base.CFilterBaseline {
+			t.Fatalf("N=%d: relevant %d bytes %d baseline %d; N=1 gave %d, %d, %d", n,
+				got.RelevantBlocks, got.CBlocksTrue, got.CFilterBaseline, base.RelevantBlocks, base.CBlocksTrue, base.CFilterBaseline)
+		}
+	}
+}
+
+func TestResultsCSV(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "results.csv")
+	table, err := createCSV(path, resultsHeader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := setStats{Name: "w", W: 1}
+	row := s.row(1, bip158P, bip158M, 170, 171)
+	if len(row) != len(resultsHeader) {
+		t.Fatalf("row has %d fields, header %d", len(row), len(resultsHeader))
+	}
+	if err := table.write(row); err != nil {
+		t.Fatal(err)
+	}
+	if err := table.close(); err != nil {
+		t.Fatal(err)
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	records, err := csv.NewReader(file).ReadAll()
+	file.Close()
+	if err != nil || len(records) != 2 || !reflect.DeepEqual(records[0], resultsHeader) {
+		t.Fatalf("records = %v, %v", records, err)
+	}
+	if _, err := createCSV(path, resultsHeader); err == nil {
+		t.Fatal("createCSV overwrote an existing file")
+	}
+}
+
+func TestFilterMatchAnyBothPaths(t *testing.T) {
+	group := streamFixtureGroups(t, 1, 1)[0]
+	elements := compactGroupElements(group).Elements
+	absent := [][]byte{{0x01, 0x02}, {0x03, 0x04}, {0x05, 0x06}}
+	key, err := basicFilterKey(group.Blocks[0].Hash)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range []uint64{bip158M, 1 << 33} { // the second makes N*M exceed 32 bits
+		filter, err := gcs.BuildGCSFilter(19, m, key, elements)
+		if err != nil {
+			t.Fatal(err)
+		}
+		member := append([][]byte{elements[0]}, absent...) // w >= N/2 selects the hash path
+		if ok, err := filterMatchAny(filter, m, key, member); err != nil || !ok {
+			t.Fatalf("M=%d: member set not matched: %v", m, err)
+		}
+		if ok, err := filterMatchAny(filter, m, key, absent); err != nil || ok {
+			t.Fatalf("M=%d: absent set matched: %v", m, err)
+		}
+	}
+}
