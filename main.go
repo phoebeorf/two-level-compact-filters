@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"crypto/sha256"
 	"encoding/binary"
+	"encoding/csv"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -16,6 +17,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -759,12 +761,114 @@ func loadBlock(cacheDir string, height int, hash string, refresh bool, fetch fun
 	return loadedBlock{Block: block, StaleHash: stale, Path: path}, nil
 }
 
+// loadCachedOnly reads a block for -offline: from its cache file only, with
+// no RPC. The hash comes from the file; readCachedBlock checks the height.
+func loadCachedOnly(cacheDir string, height int) (ExtractedBlock, error) {
+	path := cachePath(cacheDir, height)
+	block, found, err := readCachedBlock(path, height)
+	if err != nil {
+		return ExtractedBlock{}, err
+	}
+	if !found {
+		return ExtractedBlock{}, fmt.Errorf("block %d is not in the cache (%s); -offline cannot fetch it", height, path)
+	}
+	return block, nil
+}
+
+// filterParams returns the GCS parameters for the requested group size.
+// N=1 always uses the BIP158 Basic values, so the Core comparison stays
+// meaningful; -group-p and -group-m apply only to experimental groups.
+func filterParams(groupSize, groupP int, groupM uint64, groupParamsSet bool) (uint8, uint64, error) {
+	if groupSize == 1 {
+		if groupParamsSet {
+			return 0, 0, fmt.Errorf("-group-p and -group-m apply only to -group-size > 1; N=1 always uses BIP158 P=%d, M=%d", bip158P, bip158M)
+		}
+		return bip158P, bip158M, nil
+	}
+	if groupP < 1 || groupP > 32 {
+		return 0, 0, fmt.Errorf("group-p must be between 1 and 32, got %d", groupP)
+	}
+	if groupM == 0 {
+		return 0, 0, fmt.Errorf("group-m must be > 0")
+	}
+	return uint8(groupP), groupM, nil
+}
+
+// buildGroupFilter builds a group's top-level filter: the standard BIP158
+// Basic filter for N=1, the experimental grouped filter with p and m otherwise.
+func buildGroupFilter(group compactGroup, groupSize int, elements [][]byte, p uint8, m uint64) ([]byte, error) {
+	if groupSize == 1 {
+		return buildBasicFilterFromElements(group.Blocks[0].Hash, elements)
+	}
+	return buildGroupedFilterFor(group.StartHeight, group.EndHeight, group.ids(), groupSize, elements, p, m)
+}
+
+var csvHeader = []string{"group_size", "p", "m", "group_index", "start_height", "end_height",
+	"blocks", "transactions", "input_occurrences", "output_occurrences", "unique_elements",
+	"filter_bytes", "block_bytes"}
+
+type groupCSV struct {
+	file   *os.File
+	writer *csv.Writer
+}
+
+// createGroupCSV creates a new CSV file and writes its header. An existing
+// file is never overwritten.
+func createGroupCSV(path string) (*groupCSV, error) {
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0644)
+	if err != nil {
+		return nil, fmt.Errorf("create CSV %s: %w", path, err)
+	}
+	c := &groupCSV{file: file, writer: csv.NewWriter(file)}
+	if err := c.writer.Write(csvHeader); err != nil {
+		file.Close()
+		return nil, fmt.Errorf("write CSV header %s: %w", path, err)
+	}
+	return c, nil
+}
+
+func (c *groupCSV) write(row []string) error {
+	return c.writer.Write(row)
+}
+
+func (c *groupCSV) close() error {
+	c.writer.Flush()
+	if err := c.writer.Error(); err != nil {
+		c.file.Close()
+		return err
+	}
+	return c.file.Close()
+}
+
+// csvRow returns one group's CSV fields and how many of its blocks have no
+// recorded size (older cache files); those count as 0 in block_bytes.
+func csvRow(groupSize int, p uint8, m uint64, index int, group compactGroup, elements BasicElements, filterBytes int) ([]string, int) {
+	transactions, blockBytes, unsized := 0, 0, 0
+	for _, block := range group.Blocks {
+		transactions += block.TxCount
+		blockBytes += block.Size
+		if block.Size <= 0 {
+			unsized++
+		}
+	}
+	return []string{
+		strconv.Itoa(groupSize), strconv.Itoa(int(p)), strconv.FormatUint(m, 10), strconv.Itoa(index),
+		strconv.Itoa(group.StartHeight), strconv.Itoa(group.EndHeight), strconv.Itoa(len(group.Blocks)),
+		strconv.Itoa(transactions), strconv.Itoa(elements.InputCount), strconv.Itoa(elements.OutputCount),
+		strconv.Itoa(len(elements.Elements)), strconv.Itoa(filterBytes), strconv.Itoa(blockBytes),
+	}, unsized
+}
+
 func main() {
 	start := flag.Int("start", 170, "First block height (inclusive)")
 	end := flag.Int("end", 170, "Last block height (inclusive)")
 	groupSize := flag.Int("group-size", 1, "Maximum number of blocks per group")
 	cacheDir := flag.String("cache-dir", filepath.Join("data", "extracted"), "Directory for cached extracted blocks")
 	refresh := flag.Bool("refresh", false, "Ignore the cache and refetch every block via RPC")
+	offline := flag.Bool("offline", false, "Read every block from the cache only: no cookie, no RPC, no Core verification")
+	groupP := flag.Int("group-p", bip158P, "Golomb-Rice parameter P for group filters (N>1 only)")
+	groupM := flag.Uint64("group-m", bip158M, "False-positive parameter M for group filters (N>1 only)")
+	csvPath := flag.String("csv", "", "Write one CSV row per group to this new file")
 	var queries [][]byte
 	flag.Func("query", "Script hex to query (repeatable)", func(value string) error {
 		query, err := decodeQueryHex(value)
@@ -790,24 +894,55 @@ func main() {
 	if *cacheDir == "" {
 		log.Fatal("cache-dir must be nonempty")
 	}
-	if err := os.MkdirAll(*cacheDir, 0755); err != nil {
-		log.Fatalf("create cache directory: %v", err)
+	if *offline && *refresh {
+		log.Fatal("-refresh needs Bitcoin Core and cannot be combined with -offline")
 	}
+	groupParamsSet := false
+	flag.Visit(func(f *flag.Flag) {
+		if f.Name == "group-p" || f.Name == "group-m" {
+			groupParamsSet = true
+		}
+	})
+	p, m, err := filterParams(*groupSize, *groupP, *groupM, groupParamsSet)
+	if err != nil {
+		log.Fatal(err)
+	}
+	var table *groupCSV
+	if *csvPath != "" {
+		if table, err = createGroupCSV(*csvPath); err != nil {
+			log.Fatal(err)
+		}
+	}
+	mode := "online"
+	if *offline {
+		mode = "offline"
+	}
+	fmt.Printf("Run: N=%d start=%d end=%d P=%d M=%d mode=%s\n", *groupSize, *start, *end, p, m, mode)
 
-	home, err := os.UserHomeDir()
-	if err != nil {
-		log.Fatal(err)
+	var client http.Client
+	var username, password string
+	if !*offline {
+		if err := os.MkdirAll(*cacheDir, 0755); err != nil {
+			log.Fatalf("create cache directory: %v", err)
+		}
+		home, err := os.UserHomeDir()
+		if err != nil {
+			log.Fatal(err)
+		}
+		cookie, err := os.ReadFile(filepath.Join(home, ".bitcoin", ".cookie"))
+		if err != nil {
+			log.Fatal(err)
+		}
+		var ok bool
+		username, password, ok = strings.Cut(strings.TrimSpace(string(cookie)), ":")
+		if !ok || username == "" || password == "" {
+			log.Fatal("invalid RPC cookie: expected username:password")
+		}
+		client = http.Client{Timeout: 10 * time.Second}
 	}
-	cookie, err := os.ReadFile(filepath.Join(home, ".bitcoin", ".cookie"))
-	if err != nil {
-		log.Fatal(err)
-	}
-	username, password, ok := strings.Cut(strings.TrimSpace(string(cookie)), ":")
-	if !ok || username == "" || password == "" {
-		log.Fatal("invalid RPC cookie: expected username:password")
-	}
-	client := http.Client{Timeout: 10 * time.Second}
 	verificationFailed := false
+	var buildTime time.Duration
+	builtCount, unsizedBlocks := 0, 0
 	// processGroup is the former per-group loop body; continue became return.
 	processGroup := func(index int, group compactGroup) {
 		elements := compactGroupElements(group)
@@ -818,7 +953,9 @@ func main() {
 		var err error
 		if *groupSize > 1 {
 			// Even one-block partial groups remain experimental.
-			filter, err = buildGroupedFilterFor(group.StartHeight, group.EndHeight, group.ids(), *groupSize, elements.Elements, bip158P, bip158M)
+			buildStart := time.Now()
+			filter, err = buildGroupFilter(group, *groupSize, elements.Elements, p, m)
+			buildTime += time.Since(buildStart)
 			if err != nil {
 				log.Fatalf("group %d: CONSTRUCTION FAILURE: %v", index, err)
 			}
@@ -829,9 +966,19 @@ func main() {
 			fmt.Printf("  total elements: %d (unique scripts)\n", len(elements.Elements))
 			// N=1 preserves the Core-compatible BIP158 baseline, built from
 			// the elements already collected for this block.
-			filter, err = buildBasicFilterFromElements(group.Blocks[0].Hash, elements.Elements)
+			buildStart := time.Now()
+			filter, err = buildGroupFilter(group, *groupSize, elements.Elements, p, m)
+			buildTime += time.Since(buildStart)
 			if err != nil {
 				log.Fatalf("block %d: CONSTRUCTION FAILURE: %v", group.StartHeight, err)
+			}
+		}
+		builtCount++
+		if table != nil {
+			row, unsized := csvRow(*groupSize, p, m, index, group, elements, len(filter))
+			unsizedBlocks += unsized
+			if err := table.write(row); err != nil {
+				log.Fatalf("group %d: CSV FAILURE: %v", index, err)
 			}
 		}
 		if len(queries) > 0 {
@@ -845,7 +992,7 @@ func main() {
 			if err != nil {
 				log.Fatalf("group %d: CONSTRUCTION FAILURE: %v", index, err)
 			}
-			results, err := matchQueries(filter, key, queries, bip158P, bip158M)
+			results, err := matchQueries(filter, key, queries, p, m)
 			if err != nil {
 				log.Fatalf("group %d: QUERY FAILURE: %v", index, err)
 			}
@@ -858,7 +1005,8 @@ func main() {
 			}
 		}
 		// Core has no reference for our grouped construction.
-		if *groupSize > 1 {
+		// Offline runs skip the Core comparison; reported once at the end.
+		if *groupSize > 1 || *offline {
 			return
 		}
 		block := group.Blocks[0]
@@ -881,37 +1029,48 @@ func main() {
 	var loadTime time.Duration
 	for height := *start; height <= *end; height++ {
 		blockStart := time.Now()
-		hash, err := getBlockHash(&client, username, password, height)
-		if err != nil {
-			log.Fatalf("load block %d: %v", height, err)
-		}
-		// Called by loadBlock only on a cache miss, stale hash, or -refresh.
-		fetch := func(hash string) (ExtractedBlock, error) {
-			block, err := getBlock(&client, username, password, height, hash)
+		var block ExtractedBlock
+		if *offline {
+			block, err = loadCachedOnly(*cacheDir, height)
 			if err != nil {
-				return ExtractedBlock{}, err
+				log.Fatalf("load block %d: %v", height, err)
 			}
-			return extractBlock(block), nil
-		}
-		loaded, err := loadBlock(*cacheDir, height, hash, *refresh, fetch)
-		if err != nil {
-			log.Fatalf("load block %d: %v", height, err)
-		}
-		if loaded.FromCache {
 			fromCache++
 			fmt.Printf("block %d: cache\n", height)
 		} else {
-			viaRPC++
-			if loaded.StaleHash {
-				fmt.Printf("block %d: cached hash differs, refetched\n", height)
+			hash, err := getBlockHash(&client, username, password, height)
+			if err != nil {
+				log.Fatalf("load block %d: %v", height, err)
 			}
-			fmt.Printf("block %d: RPC -> %s\n", height, loaded.Path)
+			// Called by loadBlock only on a cache miss, stale hash, or -refresh.
+			fetch := func(hash string) (ExtractedBlock, error) {
+				block, err := getBlock(&client, username, password, height, hash)
+				if err != nil {
+					return ExtractedBlock{}, err
+				}
+				return extractBlock(block), nil
+			}
+			loaded, err := loadBlock(*cacheDir, height, hash, *refresh, fetch)
+			if err != nil {
+				log.Fatalf("load block %d: %v", height, err)
+			}
+			if loaded.FromCache {
+				fromCache++
+				fmt.Printf("block %d: cache\n", height)
+			} else {
+				viaRPC++
+				if loaded.StaleHash {
+					fmt.Printf("block %d: cached hash differs, refetched\n", height)
+				}
+				fmt.Printf("block %d: RPC -> %s\n", height, loaded.Path)
+			}
+			block = loaded.Block
 		}
 		loadedCount++
 		loadTime += time.Since(blockStart)
 		// Keep only identity, size, transaction count and elements; the
 		// transactions themselves are not retained past this point.
-		compact, err := compactBlockOf(loaded.Block)
+		compact, err := compactBlockOf(block)
 		if err != nil {
 			groupStart, groupEnd := acc.bounds(height)
 			err = fmt.Errorf("group blocks %d-%d: %w", groupStart, groupEnd, err)
@@ -930,6 +1089,18 @@ func main() {
 	}
 	fmt.Printf("Block loading: %d blocks (%d from cache, %d via RPC) in %s\n",
 		loadedCount, fromCache, viaRPC, loadTime.Round(time.Millisecond))
+	fmt.Printf("Filter construction: %s (%d filters)\n", buildTime.Round(time.Millisecond), builtCount)
+	if *offline && *groupSize == 1 {
+		fmt.Println("reference verification skipped (offline)")
+	}
+	if table != nil {
+		if err := table.close(); err != nil {
+			log.Fatalf("close CSV %s: %v", *csvPath, err)
+		}
+		if unsizedBlocks > 0 {
+			fmt.Printf("warning: %d blocks have no recorded size; block_bytes counts them as 0\n", unsizedBlocks)
+		}
+	}
 	if verificationFailed {
 		log.Fatal("reference verification failed: one or more references unavailable or mismatched")
 	}

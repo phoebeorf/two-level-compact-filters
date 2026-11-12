@@ -3,12 +3,15 @@ package main
 import (
 	"bytes"
 	"compress/gzip"
+	"encoding/csv"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
 	"os"
+	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -942,5 +945,174 @@ func TestGroupAccumulatorBoundsMatchBatchGroups(t *testing.T) {
 	acc = groupAccumulator{size: 3, end: 174}
 	if start, last := acc.bounds(173); start != 173 || last != 174 {
 		t.Fatalf("bounds(173) = %d-%d, want 173-174 (partial final group)", start, last)
+	}
+}
+
+func TestLoadCachedOnly(t *testing.T) {
+	dir := t.TempDir()
+	want := cacheFixtureBlock(5, cacheHashA)
+	if _, err := writeCachedBlock(dir, want); err != nil {
+		t.Fatal(err)
+	}
+	got, err := loadCachedOnly(dir, 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("offline load mismatch:\n got %+v\nwant %+v", got, want)
+	}
+	if _, err := loadCachedOnly(dir, 6); err == nil || !strings.Contains(err.Error(), "block 6") {
+		t.Fatalf("missing height: err = %v; want error naming block 6", err)
+	}
+}
+
+// streamFixtureGroups groups the first count fixture blocks the same way main does.
+func streamFixtureGroups(t *testing.T, count, n int) []compactGroup {
+	t.Helper()
+	blocks := streamFixtureBlocks()[:count]
+	acc := groupAccumulator{size: n, end: blocks[len(blocks)-1].Height}
+	var groups []compactGroup
+	for _, block := range blocks {
+		compact, err := compactBlockOf(block)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if group, ready := acc.add(compact); ready {
+			groups = append(groups, group)
+		}
+	}
+	return groups
+}
+
+func TestFilterParams(t *testing.T) {
+	p, m, err := filterParams(1, bip158P, bip158M, false)
+	if err != nil || p != bip158P || m != bip158M {
+		t.Fatalf("N=1 defaults = %d/%d, %v; want BIP158 values", p, m, err)
+	}
+	if _, _, err := filterParams(1, 21, 3139724, true); err == nil {
+		t.Fatal("N=1 with -group-p/-group-m accepted")
+	}
+	if p, m, err := filterParams(2, 21, 3139724, true); err != nil || p != 21 || m != 3139724 {
+		t.Fatalf("N=2 P=21 = %d/%d, %v", p, m, err)
+	}
+	for _, bad := range []struct {
+		p int
+		m uint64
+	}{{0, bip158M}, {33, bip158M}, {bip158P, 0}} {
+		if _, _, err := filterParams(2, bad.p, bad.m, true); err == nil {
+			t.Errorf("accepted P=%d M=%d", bad.p, bad.m)
+		}
+	}
+}
+
+func TestBasicFilterIgnoresGroupParams(t *testing.T) {
+	block := streamFixtureBlocks()[0]
+	group := streamFixtureGroups(t, 1, 1)[0]
+	p, m, err := filterParams(1, bip158P, bip158M, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := buildGroupFilter(group, 1, compactGroupElements(group).Elements, p, m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := buildBasicFilter(block)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("N=1 filter = %x, want BIP158 %x", got, want)
+	}
+}
+
+func TestGroupFilterWithOtherParams(t *testing.T) {
+	group := streamFixtureGroups(t, 2, 2)[0]
+	elements := compactGroupElements(group).Elements
+	const m21 = 3139724 // nearest integer to 1.497137 * 2^21
+	filter21, err := buildGroupFilter(group, 2, elements, 21, m21)
+	if err != nil {
+		t.Fatal(err)
+	}
+	filter19, err := buildGroupFilter(group, 2, elements, bip158P, bip158M)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Equal(filter21, filter19) {
+		t.Fatal("P=21 filter equals P=19 filter")
+	}
+	key, err := experimentalGroupKeyFor(group.StartHeight, group.EndHeight, group.ids(), 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	results, err := matchQueries(filter21, key, [][]byte{elements[0]}, 21, m21)
+	if err != nil || !results[0] {
+		t.Fatalf("group element not found with P=21: %v, %v", results, err)
+	}
+}
+
+func TestGroupCSV(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "stats.csv")
+	table, err := createGroupCSV(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	groups := streamFixtureGroups(t, 3, 2)
+	var filterBytes []int
+	for i, group := range groups {
+		elements := compactGroupElements(group)
+		filter, err := buildGroupFilter(group, 2, elements.Elements, bip158P, bip158M)
+		if err != nil {
+			t.Fatal(err)
+		}
+		filterBytes = append(filterBytes, len(filter))
+		row, unsized := csvRow(2, bip158P, bip158M, i, group, elements, len(filter))
+		if unsized != 0 {
+			t.Fatalf("group %d: %d unsized blocks", i, unsized)
+		}
+		if err := table.write(row); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := table.close(); err != nil {
+		t.Fatal(err)
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	records, err := csv.NewReader(file).ReadAll()
+	file.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	itoa := func(v int) string { return strconv.Itoa(v) }
+	want := [][]string{
+		csvHeader,
+		// Blocks 170-171: scripts {51,52,p2wpkh,57} and {52,53,57}.
+		{"2", "19", "784931", "0", "170", "171", "2", "4", "2", "7", "5", itoa(filterBytes[0]), "2001"},
+		// Block 172: the OP_RETURN output is excluded.
+		{"2", "19", "784931", "1", "172", "172", "1", "2", "1", "3", "3", itoa(filterBytes[1]), "1002"},
+	}
+	if !reflect.DeepEqual(records, want) {
+		t.Fatalf("CSV = %v\nwant %v", records, want)
+	}
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := createGroupCSV(path); err == nil {
+		t.Fatal("createGroupCSV overwrote an existing file")
+	}
+	after, err := os.ReadFile(path)
+	if err != nil || !bytes.Equal(before, after) {
+		t.Fatalf("existing CSV changed: %v", err)
+	}
+	// A block without a recorded size is counted and contributes 0 bytes.
+	unsizedGroup := groups[1]
+	unsizedGroup.Blocks = []compactBlock{unsizedGroup.Blocks[0]}
+	unsizedGroup.Blocks[0].Size = 0
+	row, unsized := csvRow(2, bip158P, bip158M, 1, unsizedGroup, compactGroupElements(unsizedGroup), 0)
+	if unsized != 1 || row[len(row)-1] != "0" {
+		t.Fatalf("unsized block: count %d, block_bytes %s", unsized, row[len(row)-1])
 	}
 }
