@@ -8,6 +8,8 @@ bin/
 
 # Local experiment data
 data/
+/results/
+/two-level-compact-filters-prototype.zip
 
 # Local development instructions and notes
 /AGENTS.md

@@ -11,9 +11,11 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/btcsuite/btcd/btcutil/gcs"
 )
@@ -1130,21 +1132,29 @@ func mustQuerySet(t *testing.T, name string, hexes ...string) querySet {
 	return set
 }
 
-// evaluateFixture runs the same per-group steps as main: grouping, top-level
-// filter construction, and evaluateGroupSets for every query set.
+// evaluateFixture runs the same per-group steps as main with one filter
+// configuration and one repetition, and returns the per-set stats.
 func evaluateFixture(t *testing.T, blocks []ExtractedBlock, n int, sets []querySet) []setStats {
 	t.Helper()
 	p, m, err := filterParams(n, bip158P, bip158M, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	index := buildElementIndex(sets)
-	stats := make([]setStats, len(sets))
-	for i, set := range sets {
-		stats[i].Name, stats[i].W = set.Name, len(set.Elements)
+	stats, _, _ := runFixtureExperiment(t, blocks, n, []filterConfig{{P: p, M: m}}, sets, 0, 1)
+	return stats[0]
+}
+
+// runFixtureExperiment runs main's per-group experiment steps over fixture
+// blocks and returns the stats, every group's filters and the experiment.
+func runFixtureExperiment(t *testing.T, blocks []ExtractedBlock, n int, configs []filterConfig, sets []querySet,
+	warmup, repeats int) ([][]setStats, [][][]byte, *experiment) {
+	t.Helper()
+	exp, err := newExperiment(n, configs, sets, warmup, repeats)
+	if err != nil {
+		t.Fatal(err)
 	}
 	acc := groupAccumulator{size: n, end: blocks[len(blocks)-1].Height}
-	var timers queryTimers
+	var filters [][][]byte
 	for _, block := range blocks {
 		compact, err := compactBlockOf(block)
 		if err != nil {
@@ -1154,15 +1164,14 @@ func evaluateFixture(t *testing.T, blocks []ExtractedBlock, n int, sets []queryS
 		if !ready {
 			continue
 		}
-		filter, err := buildGroupFilter(group, n, compactGroupElements(group).Elements, p, m)
+		result, err := exp.evaluateGroup(group)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := evaluateGroupSets(group, n, p, m, filter, sets, index, stats, &timers); err != nil {
-			t.Fatal(err)
-		}
+		filters = append(filters, result.Filters)
 	}
-	return stats
+	exp.finish()
+	return exp.stats, filters, exp
 }
 
 func TestParseQuerySets(t *testing.T) {
@@ -1314,7 +1323,7 @@ func TestResultsCSV(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := setStats{Name: "w", W: 1}
-	row := s.row(1, bip158P, bip158M, 170, 171)
+	row := resultsRow(&s, 1, bip158P, bip158M, 170, 171, runTiming{Repeats: 1})
 	if len(row) != len(resultsHeader) {
 		t.Fatalf("row has %d fields, header %d", len(row), len(resultsHeader))
 	}
@@ -1358,5 +1367,181 @@ func TestFilterMatchAnyBothPaths(t *testing.T) {
 		if ok, err := filterMatchAny(filter, m, key, absent); err != nil || ok {
 			t.Fatalf("M=%d: absent set matched: %v", m, err)
 		}
+	}
+}
+
+func TestParseGroupParams(t *testing.T) {
+	configs, err := parseGroupParams("19:784931, 21:3139724")
+	if err != nil || !reflect.DeepEqual(configs, []filterConfig{{19, 784931}, {21, 3139724}}) {
+		t.Fatalf("configs = %v, %v", configs, err)
+	}
+	for _, bad := range []string{"", "19", "19:", ":5", "a:1", "19:x", "0:5", "33:5", "19:0", "19:784931,19:784931", "19:784931,"} {
+		if _, err := parseGroupParams(bad); err == nil {
+			t.Errorf("accepted %q", bad)
+		}
+	}
+	if _, err := resolveFilterConfigs(2, 21, 3139724, true, "19:784931"); err == nil {
+		t.Error("-group-params with -group-p accepted")
+	}
+	if _, err := resolveFilterConfigs(1, bip158P, bip158M, false, "19:784931"); err == nil {
+		t.Error("-group-params with N=1 accepted")
+	}
+	if got, err := resolveFilterConfigs(2, bip158P, bip158M, false, ""); err != nil || !reflect.DeepEqual(got, []filterConfig{{bip158P, bip158M}}) {
+		t.Errorf("default configs = %v, %v", got, err)
+	}
+}
+
+func zeroTimes(stats [][]setStats) [][]setStats {
+	out := make([][]setStats, len(stats))
+	for c := range stats {
+		out[c] = append([]setStats(nil), stats[c]...)
+		for s := range out[c] {
+			out[c][s].QueryLevel1, out[c][s].QueryLevel2 = 0, 0
+		}
+	}
+	return out
+}
+
+var (
+	configA = filterConfig{P: 19, M: 784931}
+	configB = filterConfig{P: 21, M: 3139724}
+)
+
+func experimentFixtureSets(t *testing.T) []querySet {
+	return []querySet{
+		mustQuerySet(t, "in-172", "54"),
+		mustQuerySet(t, "mixed", "54", "56", "0014"+strings.Repeat("ab", 20)),
+		mustQuerySet(t, "absent", "0014"+strings.Repeat("ab", 20), "0014"+strings.Repeat("cd", 20)),
+	}
+}
+
+func TestExperimentTwoConfigsMatchSingleRuns(t *testing.T) {
+	blocks := streamFixtureBlocks()
+	sets := experimentFixtureSets(t)
+	both, bothFilters, _ := runFixtureExperiment(t, blocks, 2, []filterConfig{configA, configB}, sets, 0, 1)
+	for c, config := range []filterConfig{configA, configB} {
+		single, singleFilters, _ := runFixtureExperiment(t, blocks, 2, []filterConfig{config}, sets, 0, 1)
+		if !reflect.DeepEqual(zeroTimes(both)[c], zeroTimes(single)[0]) {
+			t.Fatalf("config %v: stats differ from a single-config pass", config)
+		}
+		for g := range singleFilters {
+			if !bytes.Equal(bothFilters[g][c], singleFilters[g][0]) {
+				t.Fatalf("config %v group %d: filter bytes differ", config, g)
+			}
+		}
+	}
+	if bytes.Equal(bothFilters[0][0], bothFilters[0][1]) {
+		t.Fatal("P=19 and P=21 group filters are identical")
+	}
+}
+
+func TestExperimentLevel2QueriedOncePerBlock(t *testing.T) {
+	blocks := streamFixtureBlocks()[:4] // N=2: groups 170-171 and 172-173
+	sets := []querySet{mustQuerySet(t, "in-172", "54")}
+	stats, _, exp := runFixtureExperiment(t, blocks, 2, []filterConfig{configA, configB}, sets, 0, 1)
+	// Group 172-173 is positive under both configurations; each of its
+	// blocks is queried once, not once per configuration.
+	if stats[0][0].GPlus != 1 || stats[1][0].GPlus != 1 || stats[0][0].QB != 2 || stats[1][0].QB != 2 {
+		t.Fatalf("stats = %+v / %+v", stats[0][0], stats[1][0])
+	}
+	if exp.level2Calls != 2 {
+		t.Fatalf("level-2 calls = %d, want 2", exp.level2Calls)
+	}
+}
+
+func TestExperimentRepeatsKeepMeasurements(t *testing.T) {
+	blocks := streamFixtureBlocks()
+	sets := experimentFixtureSets(t)
+	for _, n := range []int{1, 2} {
+		configs := []filterConfig{configA}
+		if n > 1 {
+			configs = []filterConfig{configA, configB}
+		}
+		base, baseFilters, _ := runFixtureExperiment(t, blocks, n, configs, sets, 0, 1)
+		repeated, repeatedFilters, exp := runFixtureExperiment(t, blocks, n, configs, sets, 1, 3)
+		if !reflect.DeepEqual(zeroTimes(base), zeroTimes(repeated)) || !reflect.DeepEqual(baseFilters, repeatedFilters) {
+			t.Fatalf("N=%d: repetitions changed the measurements", n)
+		}
+		if len(exp.groupBuild) != 4 || len(exp.level2) != 4 {
+			t.Fatalf("N=%d: %d repetitions recorded, want 4", n, len(exp.groupBuild))
+		}
+	}
+}
+
+func TestMedianDuration(t *testing.T) {
+	for _, tt := range []struct {
+		values []time.Duration
+		want   time.Duration
+	}{{nil, 0}, {[]time.Duration{7}, 7}, {[]time.Duration{50, 10, 30}, 30}, {[]time.Duration{40, 10, 30, 20}, 25}} {
+		if got := medianDuration(tt.values); got != tt.want {
+			t.Errorf("median(%v) = %d, want %d", tt.values, got, tt.want)
+		}
+	}
+}
+
+func TestRunManifest(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "run.json")
+	manifest := runManifest{Commit: "abc", GoVersion: "go1.27.1", BtcutilVersion: "v1.1.6", CoreVersion: "v31.1.0",
+		Hardware: readHardwareFacts(), Args: []string{"-offline"}, StartHeight: 1, EndHeight: 2, GroupSize: 16,
+		FilterParams: []filterConfig{configA, configB}, TimingWarmup: 1, TimingRepeats: 5,
+		QuerySets: "profiles.json", QuerySetsSHA256: sha256Hex([]byte("x")), StartedAt: "s", FinishedAt: "f"}
+	if err := writeRunManifest(path, manifest); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeRunManifest(path, manifest); err == nil {
+		t.Fatal("writeRunManifest overwrote an existing file")
+	}
+	if err := ensureAbsent(path); err == nil {
+		t.Fatal("ensureAbsent accepted an existing file")
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fields map[string]any
+	if err := json.Unmarshal(data, &fields); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"commit", "vcs_modified", "allow_dirty", "go_version", "btcutil_version",
+		"bitcoin_core_version", "hardware", "args", "start_height", "end_height", "group_size", "filter_params",
+		"timing_warmup", "timing_repeats", "query_sets", "query_sets_sha256", "started_at", "finished_at"} {
+		if _, ok := fields[key]; !ok {
+			t.Errorf("manifest lacks %s", key)
+		}
+	}
+	hardware := fields["hardware"].(map[string]any)
+	for _, key := range []string{"os", "arch", "kernel", "cpu_model", "cpu_count", "mem_total_kb"} {
+		if _, ok := hardware[key]; !ok {
+			t.Errorf("hardware lacks %s", key)
+		}
+	}
+}
+
+func TestBuildFactsDecision(t *testing.T) {
+	info := func(modified string) *debug.BuildInfo {
+		bi := &debug.BuildInfo{GoVersion: "go1.27.1",
+			Deps: []*debug.Module{{Path: "github.com/btcsuite/btcd/btcutil", Version: "v1.1.6"}}}
+		if modified != "" {
+			bi.Settings = []debug.BuildSetting{{Key: "vcs.revision", Value: "abc"}, {Key: "vcs.modified", Value: modified}}
+		}
+		return bi
+	}
+	clean := buildFactsFrom(info("false"))
+	if clean.Revision != "abc" || !clean.HasVCS || clean.Modified || clean.BtcutilVersion != "v1.1.6" || clean.GoVersion != "go1.27.1" {
+		t.Fatalf("facts = %+v", clean)
+	}
+	if err := checkBuildFacts(clean, false); err != nil {
+		t.Fatal(err)
+	}
+	for name, facts := range map[string]buildFacts{"modified": buildFactsFrom(info("true")), "no vcs": buildFactsFrom(info(""))} {
+		if err := checkBuildFacts(facts, false); err == nil {
+			t.Errorf("%s binary accepted", name)
+		}
+		if err := checkBuildFacts(facts, true); err != nil {
+			t.Errorf("%s binary refused with -allow-dirty: %v", name, err)
+		}
+	}
+	if facts := buildFactsFrom(nil); facts.HasVCS {
+		t.Fatal("nil build info reported VCS")
 	}
 }

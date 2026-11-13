@@ -18,6 +18,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"time"
@@ -1038,11 +1039,6 @@ func (s *setStats) addGroup(grouped bool, groupFilterBytes int, groupPositive bo
 	return nil
 }
 
-var resultsHeader = []string{"group_size", "p", "m", "start_height", "end_height", "set_name", "w",
-	"B", "G", "G_plus", "r_G", "Q_G", "Q_B", "C_group", "C_level2", "C_filter", "C_filter_baseline",
-	"relevant_groups", "FP_G", "relevant_blocks", "candidate_blocks", "FP_B",
-	"C_blocks_true", "C_blocks_false", "C_comm", "query_ns_level1", "query_ns_level2"}
-
 // row returns this set's results CSV fields; r_G is empty when there are no groups (N=1).
 func (s *setStats) row(groupSize int, p uint8, m uint64, start, end int) []string {
 	rG := ""
@@ -1060,94 +1056,6 @@ func (s *setStats) row(groupSize int, p uint8, m uint64, start, end int) []strin
 		i64(s.QueryLevel1.Nanoseconds()), i64(s.QueryLevel2.Nanoseconds())}
 }
 
-type queryTimers struct {
-	BlockBuild time.Duration // BIP158 block filters built for level 2 (N>1 only)
-	Level1     time.Duration
-	Level2     time.Duration
-}
-
-// evaluateGroupSets applies every query set to one group. groupFilter is the
-// group's top-level filter (for N=1, the block's BIP158 filter). For N>1 the
-// BIP158 filter of every block is built here, whether or not a set reaches
-// level 2, for S_B(b). Ground truth comes from the exact block element sets.
-// Only the MatchAny calls are timed.
-func evaluateGroupSets(group compactGroup, groupSize int, p uint8, m uint64, groupFilter []byte,
-	sets []querySet, index map[string][]int, stats []setStats, timers *queryTimers) error {
-	grouped := groupSize > 1
-	blockFilters := make([]*gcs.Filter, len(group.Blocks))
-	blockKeys := make([][gcs.KeySize]byte, len(group.Blocks))
-	blockBytes := make([]int, len(group.Blocks))
-	relevant := make([][]bool, len(group.Blocks))
-	for i, block := range group.Blocks {
-		serialized := groupFilter
-		if grouped {
-			start := time.Now()
-			var err error
-			serialized, err = buildBasicFilterFromElements(block.Hash, block.Elements.Elements)
-			timers.BlockBuild += time.Since(start)
-			if err != nil {
-				return fmt.Errorf("block %d: build BIP158 filter: %w", block.Height, err)
-			}
-		}
-		filter, err := gcs.FromNBytes(bip158P, bip158M, serialized)
-		if err != nil {
-			return fmt.Errorf("block %d: decode BIP158 filter: %w", block.Height, err)
-		}
-		key, err := basicFilterKey(block.Hash)
-		if err != nil {
-			return fmt.Errorf("block %d: %w", block.Height, err)
-		}
-		blockFilters[i], blockKeys[i], blockBytes[i] = filter, key, len(serialized)
-		relevant[i] = relevantSets(index, block.Elements.Elements, len(sets))
-	}
-	var topFilter *gcs.Filter
-	var topKey [gcs.KeySize]byte
-	if grouped {
-		var err error
-		if topFilter, err = gcs.FromNBytes(p, m, groupFilter); err != nil {
-			return fmt.Errorf("decode group filter: %w", err)
-		}
-		if topKey, err = experimentalGroupKeyFor(group.StartHeight, group.EndHeight, group.ids(), groupSize); err != nil {
-			return err
-		}
-	}
-	outcomes := make([]blockOutcome, len(group.Blocks))
-	for s, set := range sets {
-		positive := false
-		if grouped {
-			start := time.Now()
-			var err error
-			positive, err = filterMatchAny(topFilter, m, topKey, set.Elements)
-			elapsed := time.Since(start)
-			timers.Level1 += elapsed
-			stats[s].QueryLevel1 += elapsed
-			if err != nil {
-				return fmt.Errorf("query set %q: group filter: %w", set.Name, err)
-			}
-		}
-		for i, block := range group.Blocks {
-			outcomes[i] = blockOutcome{Height: block.Height, Size: block.Size, FilterBytes: blockBytes[i], Relevant: relevant[i][s]}
-			if grouped && !positive {
-				continue
-			}
-			// No early termination: every block of a positive group is queried.
-			start := time.Now()
-			candidate, err := filterMatchAny(blockFilters[i], bip158M, blockKeys[i], set.Elements)
-			elapsed := time.Since(start)
-			timers.Level2 += elapsed
-			stats[s].QueryLevel2 += elapsed
-			if err != nil {
-				return fmt.Errorf("query set %q: block %d filter: %w", set.Name, block.Height, err)
-			}
-			outcomes[i].Candidate = candidate
-		}
-		if err := stats[s].addGroup(grouped, len(groupFilter), positive, outcomes); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 func main() {
 	start := flag.Int("start", 170, "First block height (inclusive)")
 	end := flag.Int("end", 170, "Last block height (inclusive)")
@@ -1163,6 +1071,12 @@ func main() {
 	profilesPath := flag.String("generate-profiles", "", "Generate the Section 6.4 client profiles for -start..-end into this new JSON file (-offline only)")
 	manifestPath := flag.String("profiles-manifest", "", "Write a CSV manifest of the generated profiles to this new file")
 	profileSeed := flag.Uint64("profile-seed", 20261112, "Base seed for -generate-profiles")
+	groupParams := flag.String("group-params", "", "Comma-separated P:M pairs for group filters, evaluated in one pass (N>1, needs -query-sets)")
+	timingRepeats := flag.Int("timing-repeats", 1, "Timed repetitions of construction and queries per group (needs -query-sets)")
+	timingWarmup := flag.Int("timing-warmup", 0, "Untimed warm-up repetitions per group (needs -query-sets)")
+	runManifestPath := flag.String("run-manifest", "", "Write a JSON record of this run to this new file (needs -query-sets and -core-version)")
+	coreVersion := flag.String("core-version", "", "Bitcoin Core version recorded in -run-manifest")
+	allowDirty := flag.Bool("allow-dirty", false, "Allow -run-manifest with a binary built from a modified tree or without VCS information")
 	var queries [][]byte
 	flag.Func("query", "Script hex to query (repeatable)", func(value string) error {
 		query, err := decodeQueryHex(value)
@@ -1173,6 +1087,7 @@ func main() {
 		return nil
 	})
 	flag.Parse()
+	startedAt := time.Now().UTC()
 	if flag.NArg() != 0 {
 		log.Fatal("unexpected positional arguments; use -start and -end")
 	}
@@ -1207,19 +1122,37 @@ func main() {
 			groupParamsSet = true
 		}
 	})
-	p, m, err := filterParams(*groupSize, *groupP, *groupM, groupParamsSet)
+	configs, err := resolveFilterConfigs(*groupSize, *groupP, *groupM, groupParamsSet, *groupParams)
 	if err != nil {
 		log.Fatal(err)
 	}
+	p, m := configs[0].P, configs[0].M
 	if *querySetsPath != "" && len(queries) > 0 {
 		log.Fatal("-query-sets cannot be combined with -query")
 	}
 	if *resultsPath != "" && *querySetsPath == "" {
 		log.Fatal("-results-csv needs -query-sets")
 	}
+	if *querySetsPath == "" && (*groupParams != "" || *timingRepeats != 1 || *timingWarmup != 0 || *runManifestPath != "") {
+		log.Fatal("-group-params, -timing-repeats, -timing-warmup and -run-manifest need -query-sets")
+	}
+	var facts buildFacts
+	if *runManifestPath != "" {
+		if *coreVersion == "" {
+			log.Fatal("-run-manifest needs -core-version")
+		}
+		if err := ensureAbsent(*runManifestPath); err != nil {
+			log.Fatal(err)
+		}
+		info, _ := debug.ReadBuildInfo()
+		facts = buildFactsFrom(info)
+		if err := checkBuildFacts(facts, *allowDirty); err != nil {
+			log.Fatal(err)
+		}
+	}
 	var sets []querySet
-	var elementIndex map[string][]int
-	var setResults []setStats
+	var exp *experiment
+	var querySetsHash string
 	if *querySetsPath != "" {
 		data, err := os.ReadFile(*querySetsPath)
 		if err != nil {
@@ -1228,10 +1161,9 @@ func main() {
 		if sets, err = parseQuerySets(data); err != nil {
 			log.Fatal(err)
 		}
-		elementIndex = buildElementIndex(sets)
-		setResults = make([]setStats, len(sets))
-		for i, set := range sets {
-			setResults[i].Name, setResults[i].W = set.Name, len(set.Elements)
+		querySetsHash = sha256Hex(data)
+		if exp, err = newExperiment(*groupSize, configs, sets, *timingWarmup, *timingRepeats); err != nil {
+			log.Fatal(err)
 		}
 	}
 	var table *groupCSV
@@ -1250,7 +1182,11 @@ func main() {
 	if *offline {
 		mode = "offline"
 	}
-	fmt.Printf("Run: N=%d start=%d end=%d P=%d M=%d mode=%s\n", *groupSize, *start, *end, p, m, mode)
+	if len(configs) == 1 {
+		fmt.Printf("Run: N=%d start=%d end=%d P=%d M=%d mode=%s\n", *groupSize, *start, *end, p, m, mode)
+	} else {
+		fmt.Printf("Run: N=%d start=%d end=%d params=%s mode=%s\n", *groupSize, *start, *end, formatConfigs(configs), mode)
+	}
 
 	var client http.Client
 	var username, password string
@@ -1275,10 +1211,66 @@ func main() {
 	}
 	verificationFailed := false
 	var buildTime time.Duration
-	var timers queryTimers
 	builtCount, unsizedBlocks := 0, 0
+	// processExperimentGroup evaluates one group with -query-sets: every
+	// configuration and set, with timing repetitions, in the experiment.
+	processExperimentGroup := func(index int, group compactGroup) {
+		result, err := exp.evaluateGroup(group)
+		if err != nil {
+			log.Fatalf("group %d: QUERY SET FAILURE: %v", index, err)
+		}
+		elements := result.Elements
+		fmt.Printf("Group %d: blocks %d-%d\n", index, group.StartHeight, group.EndHeight)
+		fmt.Printf("  input elements: %d (eligible occurrences)\n", elements.InputCount)
+		fmt.Printf("  output elements: %d (eligible occurrences)\n", elements.OutputCount)
+		if *groupSize > 1 {
+			fmt.Printf("  unique elements: %d\n", len(elements.Elements))
+			for c, config := range configs {
+				if len(configs) == 1 {
+					fmt.Printf("  serialized filter bytes: %d\n", len(result.Filters[c]))
+				} else {
+					fmt.Printf("  serialized filter bytes (P=%d M=%d): %d\n", config.P, config.M, len(result.Filters[c]))
+				}
+			}
+			fmt.Println("  construction: experimental grouped GCS v1")
+		} else {
+			fmt.Printf("  total elements: %d (unique scripts)\n", len(elements.Elements))
+		}
+		builtCount += len(result.Filters)
+		if table != nil {
+			for c, config := range configs {
+				row, unsized := csvRow(*groupSize, config.P, config.M, index, group, elements, len(result.Filters[c]))
+				if c == 0 {
+					unsizedBlocks += unsized
+				}
+				if err := table.write(row); err != nil {
+					log.Fatalf("group %d: CSV FAILURE: %v", index, err)
+				}
+			}
+		}
+		if *groupSize > 1 || *offline {
+			return
+		}
+		block := group.Blocks[0]
+		reference, err := getBasicFilter(&client, username, password, block.Hash)
+		if err != nil {
+			fmt.Printf("block %d: REFERENCE UNAVAILABLE: %v\n", block.Height, err)
+			verificationFailed = true
+			return
+		}
+		if !bytes.Equal(result.Filters[0], reference) {
+			fmt.Printf("block %d: MISMATCH (ours: %x, Core: %x)\n", block.Height, result.Filters[0], reference)
+			verificationFailed = true
+			return
+		}
+		fmt.Printf("block %d: MATCH\n", block.Height)
+	}
 	// processGroup is the former per-group loop body; continue became return.
 	processGroup := func(index int, group compactGroup) {
+		if exp != nil {
+			processExperimentGroup(index, group)
+			return
+		}
 		elements := compactGroupElements(group)
 		fmt.Printf("Group %d: blocks %d-%d\n", index, group.StartHeight, group.EndHeight)
 		fmt.Printf("  input elements: %d (eligible occurrences)\n", elements.InputCount)
@@ -1313,11 +1305,6 @@ func main() {
 			unsizedBlocks += unsized
 			if err := table.write(row); err != nil {
 				log.Fatalf("group %d: CSV FAILURE: %v", index, err)
-			}
-		}
-		if sets != nil {
-			if err := evaluateGroupSets(group, *groupSize, p, m, filter, sets, elementIndex, setResults, &timers); err != nil {
-				log.Fatalf("group %d: QUERY SET FAILURE: %v", index, err)
 			}
 		}
 		if len(queries) > 0 {
@@ -1428,6 +1415,14 @@ func main() {
 	}
 	fmt.Printf("Block loading: %d blocks (%d from cache, %d via RPC) in %s\n",
 		loadedCount, fromCache, viaRPC, loadTime.Round(time.Millisecond))
+	var timing runTiming
+	if exp != nil {
+		timing = exp.finish()
+		buildTime = timing.ConstructGroup
+		if *groupSize == 1 {
+			buildTime = timing.ConstructBlock
+		}
+	}
 	fmt.Printf("Filter construction: %s (%d filters)\n", buildTime.Round(time.Millisecond), builtCount)
 	if *offline && *groupSize == 1 {
 		fmt.Println("reference verification skipped (offline)")
@@ -1440,28 +1435,45 @@ func main() {
 			fmt.Printf("warning: %d blocks have no recorded size; block_bytes counts them as 0\n", unsizedBlocks)
 		}
 	}
-	if sets != nil {
-		groupBuild, blockBuild := buildTime, timers.BlockBuild
-		if *groupSize == 1 {
-			groupBuild, blockBuild = 0, buildTime
+	if exp != nil {
+		suffix := ""
+		if timing.Repeats > 1 || timing.Warmup > 0 {
+			suffix = fmt.Sprintf(" (medians of %d repetitions after %d warm-up)", timing.Repeats, timing.Warmup)
 		}
-		fmt.Printf("Query-set timing: group filter construction %s, block filter construction %s, level-1 queries %s, level-2 queries %s\n",
-			groupBuild.Round(time.Millisecond), blockBuild.Round(time.Millisecond),
-			timers.Level1.Round(time.Millisecond), timers.Level2.Round(time.Millisecond))
-		for i := range setResults {
-			s := &setResults[i]
-			fmt.Printf("set %s: w=%d relevant_blocks=%d candidate_blocks=%d FP_B=%d G_plus=%d FP_G=%d C_comm=%d\n",
-				s.Name, s.W, s.RelevantBlocks, s.CandidateBlocks, s.FPB, s.GPlus, s.FPG,
-				s.CGroup+s.CLevel2+s.CBlocksTrue+s.CBlocksFalse)
-			if resultsTable != nil {
-				if err := resultsTable.write(s.row(*groupSize, p, m, *start, *end)); err != nil {
-					log.Fatalf("results CSV: %v", err)
+		fmt.Printf("Query-set timing: group filter construction %s, block filter construction %s, level-1 queries %s, level-2 queries %s%s\n",
+			timing.ConstructGroup.Round(time.Millisecond), timing.ConstructBlock.Round(time.Millisecond),
+			timing.Level1.Round(time.Millisecond), timing.Level2.Round(time.Millisecond), suffix)
+		for c, config := range configs {
+			for s := range sets {
+				st := &exp.stats[c][s]
+				label := st.Name
+				if len(configs) > 1 {
+					label = fmt.Sprintf("%s [P=%d M=%d]", st.Name, config.P, config.M)
+				}
+				fmt.Printf("set %s: w=%d relevant_blocks=%d candidate_blocks=%d FP_B=%d G_plus=%d FP_G=%d C_comm=%d\n",
+					label, st.W, st.RelevantBlocks, st.CandidateBlocks, st.FPB, st.GPlus, st.FPG,
+					st.CGroup+st.CLevel2+st.CBlocksTrue+st.CBlocksFalse)
+				if resultsTable != nil {
+					if err := resultsTable.write(resultsRow(st, *groupSize, config.P, config.M, *start, *end, timing)); err != nil {
+						log.Fatalf("results CSV: %v", err)
+					}
 				}
 			}
 		}
 		if resultsTable != nil {
 			if err := resultsTable.close(); err != nil {
 				log.Fatalf("close results CSV %s: %v", *resultsPath, err)
+			}
+		}
+		if *runManifestPath != "" {
+			manifest := runManifest{Commit: facts.Revision, VCSModified: facts.Modified, AllowDirty: *allowDirty,
+				GoVersion: facts.GoVersion, BtcutilVersion: facts.BtcutilVersion, CoreVersion: *coreVersion,
+				Hardware: readHardwareFacts(), Args: os.Args[1:], StartHeight: *start, EndHeight: *end,
+				GroupSize: *groupSize, FilterParams: configs, TimingWarmup: *timingWarmup, TimingRepeats: *timingRepeats,
+				QuerySets: *querySetsPath, QuerySetsSHA256: querySetsHash,
+				StartedAt: startedAt.Format(time.RFC3339), FinishedAt: time.Now().UTC().Format(time.RFC3339)}
+			if err := writeRunManifest(*runManifestPath, manifest); err != nil {
+				log.Fatal(err)
 			}
 		}
 	}
