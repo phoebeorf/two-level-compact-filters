@@ -1160,6 +1160,9 @@ func main() {
 	csvPath := flag.String("csv", "", "Write one CSV row per group to this new file")
 	querySetsPath := flag.String("query-sets", "", "JSON file of named query sets (client profiles) for two-level evaluation")
 	resultsPath := flag.String("results-csv", "", "Write one CSV row per query set to this new file (needs -query-sets)")
+	profilesPath := flag.String("generate-profiles", "", "Generate the Section 6.4 client profiles for -start..-end into this new JSON file (-offline only)")
+	manifestPath := flag.String("profiles-manifest", "", "Write a CSV manifest of the generated profiles to this new file")
+	profileSeed := flag.Uint64("profile-seed", 20261112, "Base seed for -generate-profiles")
 	var queries [][]byte
 	flag.Func("query", "Script hex to query (repeatable)", func(value string) error {
 		query, err := decodeQueryHex(value)
@@ -1187,6 +1190,16 @@ func main() {
 	}
 	if *offline && *refresh {
 		log.Fatal("-refresh needs Bitcoin Core and cannot be combined with -offline")
+	}
+	if *profilesPath != "" || *manifestPath != "" {
+		otherModes := len(queries) > 0 || *querySetsPath != "" || *csvPath != "" || *resultsPath != ""
+		if err := checkProfileFlags(*profilesPath, *offline, otherModes); err != nil {
+			log.Fatal(err)
+		}
+		if err := runProfileGeneration(*cacheDir, *start, *end, *profileSeed, *profilesPath, *manifestPath); err != nil {
+			log.Fatal(err)
+		}
+		return
 	}
 	groupParamsSet := false
 	flag.Visit(func(f *flag.Flag) {
