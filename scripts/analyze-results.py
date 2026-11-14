@@ -11,6 +11,7 @@ Usage: scripts/analyze-results.py [--results DIR] [--thesis DIR]
 import argparse
 import csv
 import json
+import math
 import os
 import re
 import sys
@@ -103,6 +104,13 @@ def load(results):
     previous = read_csv(os.path.join(results, 'exp-n1-p19.csv'))
     with open(os.path.join(results, 'n1-903168-929375.out')) as f:
         core_log = f.read()
+    # Smoke test: one real script of the interval (set "one-real").
+    smoke = [r for r in read_csv(os.path.join(results, 'smoke-n1.csv')) if r['set_name'] == 'one-real']
+    check(len(smoke) == 1, 'smoke-n1.csv: set one-real missing or repeated')
+    smoke = smoke[0]
+    check((int(smoke['start_height']), int(smoke['end_height'])) == (START, END) and smoke['w'] == '1',
+          'smoke-n1.csv: one-real is not a single script over the experimental interval')
+    runs[1]['smoke_real_blocks'] = int(smoke['relevant_blocks'])
     return profiles, runs, previous, core_log
 
 
@@ -572,6 +580,61 @@ def analyze(profiles, runs, facts):
     check('dispersed' in widest[1], 'text claim: widest seed range not in a dispersed profile')
     above = [n for n in GROUPED if ratio(n, BASE_P, 'dispersed') > 1]
     check(above and all(n in above for n in GROUPED if n >= min(above)), 'text claim: dispersed ratio not above one from its first N')
+    # Values used by the discussion in Chapter 8.
+    out.macro('block-filter-mean-kb', fdec(EXPECTED_BASELINE / B / 1e3, 1))
+    out.macro('smoke-real-blocks', fint(runs[1]['smoke_real_blocks']))
+    extra_min, saved_max = None, None
+    for n in GROUPED:
+        out.macro(f'groups-n{n}', fint(by[n][(names[0], BASE_P)]['G']))
+        for p in PS[1:]:
+            extra = sum(by[n][(s, p)]['C_group'] - by[n][(s, BASE_P)]['C_group'] for s in names) / len(names)
+            saved = sum(by[n][(s, BASE_P)]['C_level2'] + by[n][(s, BASE_P)]['C_blocks_false']
+                        - by[n][(s, p)]['C_level2'] - by[n][(s, p)]['C_blocks_false'] for s in names) / len(names)
+            check(extra > saved, f'text claim: P={p} saves more than it adds at N={n}')
+            out.macro(f'p-extra-group-mb-n{n}-p{p}', fdec(mb(extra), 1))
+            out.macro(f'p-saved-mb-n{n}-p{p}', fdec(mb(saved), 1))
+            extra_min = extra if extra_min is None else min(extra_min, extra)
+            saved_max = saved if saved_max is None else max(saved_max, saved)
+    out.macro('p-extra-group-mb-min', fdec(mb(extra_min), 1))
+    out.macro('p-saved-mb-max', fdec(mb(saved_max), 1))
+    for n in GROUPED:
+        gap = abs(sum(g['unique_elements'] for g in runs[n]['groups'] if g['p'] == BASE_P) / total_n1
+                  - by[n][(names[0], BASE_P)]['C_group'] / EXPECTED_BASELINE)
+        check(gap < 0.01, f'text claim: C_group share and element share differ by {gap:.3f} at N={n}')
+    w1000 = [s for s in names if profiles[s]['w'] == 1000]
+    for n in NS:
+        out.macro(f'fpb-w1000-mean-n{n}', fdec(sum(by[n][(s, BASE_P)]['FP_B'] for s in w1000) / len(w1000), 2))
+        out.macro(f'blocks-false-w1000-mb-n{n}',
+                  fdec(mb(sum(by[n][(s, BASE_P)]['C_blocks_false'] for s in w1000) / len(w1000)), 1))
+        if n > 1:
+            check(sum(by[n][(s, BASE_P)]['FP_B'] for s in w1000) < sum(base[s]['FP_B'] for s in w1000),
+                  f'text claim: w=1000 FP_B not below N=1 at N={n}')
+            out.macro(f'fpg-exp-perset-w1000-n{n}', fdec(1000 * by[n][(names[0], BASE_P)]['G'] / CONFIGS[BASE_P], 2))
+    lam = sum(r['w'] * r['G'] / CONFIGS[largest[1]] for r in rows_of(*largest).values())
+    k = sum(r['FP_G'] for r in rows_of(*largest).values())
+    terms = [math.exp(i * math.log(lam) - lam - math.lgamma(i + 1)) for i in range(k + 1)]
+    tail = sum(terms) if k < lam else 1 - sum(terms[:-1])
+    out.macro('fpg-maxdiff-poisson', fdec(tail, 3))
+    out.macro('fpg-cells', fint(len(fpg_diff)))
+    a500 = [s for s in names if profiles[s]['a'] == 500]
+    out.macro('sets-a500', fint(len(a500)))
+    out.macro('comm-share-a500-pct', fdec(100 * sum(base[s]['C_comm'] for s in a500)
+                                          / sum(base[s]['C_comm'] for s in names), 1))
+    set_means, set_medians = {}, {}
+    for n in GROUPED:
+        per_set = sorted(by[n][(s, BASE_P)]['C_comm'] / base[s]['C_comm'] for s in names)
+        set_means[n] = sum(per_set) / len(per_set)
+        mid = len(per_set) // 2
+        set_medians[n] = per_set[mid] if len(per_set) % 2 else (per_set[mid - 1] + per_set[mid]) / 2
+        out.macro(f'ratio-setmean-n{n}-p19', fdec(set_means[n], 3))
+        out.macro(f'ratio-setmedian-n{n}-p19', fdec(set_medians[n], 3))
+    out.macro('best-setmean-n', str(min(GROUPED, key=set_means.get)))
+    out.macro('best-setmedian-n', str(min(GROUPED, key=set_medians.get)))
+    a5 = [s for s in names if profiles[s]['a'] == 5]
+    out.macro('gplus-mean-n256-a5', fdec(sum(by[256][(s, BASE_P)]['G_plus'] for s in a5) / len(a5), 1))
+    dispersed50 = [s for s in names if profiles[s]['a'] == 50 and profiles[s]['dist'] == 'dispersed']
+    check(all(by[2016][(s, BASE_P)]['relevant_groups'] == by[2016][(s, BASE_P)]['G'] for s in dispersed50),
+          'text claim: not every N=2016 group of the dispersed a=50 sets is relevant')
     check(best['all'] == (256, BASE_P) and best['a0'][0] == 2016 and best['clustered'][0] == 2016,
           'text claim: best configurations changed')
     check(ratio(2016, BASE_P, 'dispersed') > 1 and ratio(2016, BASE_P, 'a500') > ratio(*best['a500'], 'a500'),
