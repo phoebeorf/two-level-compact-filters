@@ -6,17 +6,20 @@ Department of Informatics and Telecommunications, UoA
 
 ## Overview
 
-This repository contains the Go prototype for my academic thesis on Bitcoin
-light clients and compact block filtering.
+This repository contains the Go prototype and the experiment tooling for my
+academic thesis on Bitcoin light clients and compact block filtering.
 
 **Research question:** Can grouping N consecutive Bitcoin blocks under compact
 filters reduce light-client communication and computation costs compared with
 standard per-block BIP158 Basic filtering?
 
-The intended two-level design uses a group filter to decide whether lower-level
-per-block filters need examination. The current prototype implements extraction,
-grouped-filter construction, and querying; two-level retrieval remains planned.
-Cost reductions and privacy improvements are hypotheses, not established results.
+The two-level design adds a group filter over N consecutive blocks. A client
+queries the group filter first; only if it matches are the standard BIP158
+filters of the group's blocks queried to find candidate blocks. The prototype
+implements both levels, classifies every result against ground truth from the
+exact block contents, and computes the cost quantities used in the thesis.
+Implementation details are in Chapter 5 of the thesis and the experimental
+setup in Chapter 6.
 
 ## Development Approach
 
@@ -34,30 +37,39 @@ The milestones were:
 8. Experimental N>1 grouped-filter prototype
 9. Large-scale evaluation and cost comparison
 
-This incremental approach allowed me to separate data extraction, protocol correctness, experimental design, and evaluation, instead of implementing the whole system at once.
+This incremental approach allowed me to separate data extraction, protocol correctness, experimental design, and evaluation, instead of implementing the whole system at once. All nine milestones are complete.
 
 ## Tech Stack
 
 - **Go 1.27.1**, implementation language
 - **Bitcoin Core 31.1.0**, blockchain data and reference filters
 - **JSON-RPC**, communication with Bitcoin Core
-- **btcsuite/gcs**, GCS construction and querying
+- **btcsuite/btcutil/gcs v1.1.6**, GCS construction and querying
+- **Python 3 (standard library only)**, result analysis
 - **BIP157 / BIP158**, compact-filter protocol references
 
 ## Architecture
 
-Bitcoin Core RPC -> extracted blocks -> consecutive groups -> GCS filters -> queries.
+Bitcoin Core RPC or local cache -> extracted blocks -> compact per-block records -> one group at a time -> group and BIP158 filters -> two-level queries -> CSV results.
 
-RPC decoding and thesis extraction models are separate; block boundaries and input/output provenance are preserved. Standard N=1 filters use BIP158 block keys and P=19/M=784931. N>1 filters encode the unique script union with our experimental v1 key derived from a domain tag, metadata, and ordered block hashes, not by combining existing filter bytes.
+RPC decoding and thesis extraction models are separate; block boundaries, input/output provenance and the serialized block size are preserved. Standard N=1 filters use BIP158 block keys and P=19/M=784931. N>1 filters encode the unique script union of the group with an experimental v1 key, the first 16 bytes of a SHA-256 over a domain tag, the group metadata and the ordered block hashes. They are built from the union, not by combining existing filter bytes.
 
-N is a maximum size. Partial groups remain experimental for requested N>1, even with one block. The key supports reproducibility, not authentication. Construction uses btcutil/gcs v1.1.6; queries reuse constructed filters with the same key and parameters.
+Blocks are processed one group at a time: each loaded block is reduced to its height, hash, size, transaction count and deduplicated elements, and at most one group is held in memory. N is a maximum size; a partial final group remains experimental for N>1, even with one block.
+
+With query sets, each group filter is queried with a whole set at once; a positive group causes the BIP158 filter of every block in the group to be queried, with no early termination. Ground truth comes from the exact element set of each block. A relevant block that is not a candidate, or a relevant group whose filter does not match, stops the run as a bug.
 
 ## Project Structure
 
 ```text
 .
-├── main.go       # Extraction, grouping, filters, querying
-├── main_test.go  # Unit and compatibility tests
+├── main.go                     # RPC, extraction, cache, filters, keys, queries, CLI
+├── experiment.go               # Multi-parameter evaluation, timing repetitions, run manifest
+├── profiles.go                 # Client profile generator (thesis Section 6.4)
+├── main_test.go                # Tests for extraction, filters, keys, cache, queries, metrics
+├── profiles_test.go            # Tests for the profile generator
+├── scripts/
+│   ├── run-experiments.sh      # Runs the Chapter 6 experiments
+│   └── analyze-results.py      # Generates the thesis tables, figure data and values
 ├── go.mod
 ├── go.sum
 ├── .gitignore
@@ -73,33 +85,66 @@ N is a maximum size. Partial groups remain experimental for requested N>1, even 
 - Output `OP_RETURN` scripts are excluded.
 - Raw scripts are deduplicated before GCS construction.
 - Missing required prevouts cause explicit failures.
-- `N=1` preserves standard BIP158 behavior.
-- `N>1` uses our experimental grouped-filter definition.
+- `N=1` preserves standard BIP158 behavior and always uses P=19, M=784931.
+- `N>1` uses our experimental grouped-filter definition; its P and M can be changed.
 - Group keys depend on ordered block membership.
 - Group keys are deterministic and public.
-- `P` and `M` remain independent parameters.
+- `P` and `M` remain independent parameters and do not enter the group key.
 - MATCH means possibly present, not proof.
+- Output files are never overwritten.
 
 ## Usage
 
-Prerequisites: Go matching the module's declared 1.27.1 version and local mainnet Bitcoin Core RPC at http://127.0.0.1:8332/. Authentication uses $HOME/.bitcoin/.cookie without hard-coded credentials. Core must retain the requested blocks and required prevout data; N=1 verification also requires an available Basic filter index.
+Prerequisites: Go matching the module's declared 1.27.1 version. Online runs need a local mainnet Bitcoin Core RPC at http://127.0.0.1:8332/, authenticated with `$HOME/.bitcoin/.cookie`; Core must retain the requested blocks and their undo data, and N=1 verification needs `-blockfilterindex`. Offline runs need only the cache.
 
-Run from the repository root:
+### Building filters
 
 ```bash
-go run . -start 170 -end 175 -group-size 1
-go run . -start 170 -end 175 -group-size 3
+go run . -start 170 -end 175 -group-size 1          # N=1, verified against Core's getblockfilter
+go run . -start 170 -end 175 -group-size 3          # experimental groups
 go run . -start 170 -end 175 -group-size 3 -query 51 -query 52
-go run . -start 170 -end 175 -cache-dir /tmp/block-cache
-go run . -start 170 -end 175 -refresh
+go run . -offline -start 903168 -end 929375 -group-size 256 -csv groups.csv
 ```
 
-Extracted blocks are cached as gzip-compressed JSON files, `block-N.json.gz`, in `-cache-dir` (default `data/extracted`). For each height the program always calls `getblockhash`. It skips `getblock` only when the cached file holds that same hash. A different hash, for example after a reorg, triggers a refetch and overwrites the file. `-refresh` ignores the cache and refetches every block. A corrupt cache file (bad gzip or JSON, wrong height, empty hash, no transactions) stops the run with an error naming the file; delete it or rerun with `-refresh`. Files are written atomically via a temporary `.block-N.json.gz.tmp-*` file and a rename. Bitcoin Core RPC is still required with a full cache, both for `getblockhash` and for N=1 verification.
+`-start` and `-end` are inclusive and default to 170; `-group-size` defaults to 1. `-query` takes script hex and can be repeated. `-csv` writes one row per group (blocks, transactions, element counts, filter bytes, block bytes). For N>1, `-group-p` and `-group-m` set other group-filter parameters.
 
-Start/end are inclusive and each defaults to 170. Group-size defaults to 1 and must be positive. Repeat -query for multiple script-hex values; these example scripts are not guaranteed members. Empty, malformed, and odd-length hex is rejected before RPC access. Printed hex is lowercase and query order is preserved. Queries never affect construction.
+### Cache and offline mode
 
-**MATCH means possibly present, not proof of transaction membership.**
-**NO MATCH means absent from this filter's eligible element set**, assuming complete, correct construction and the same key and parameters.
+Extracted blocks are cached as gzip-compressed JSON files, `block-N.json.gz`, in `-cache-dir` (default `data/extracted`, ignored by Git). Online, the program calls `getblockhash` for each height and calls `getblock` only when the cached file does not hold that hash; `-refresh` refetches every block. A corrupt cache file stops the run with an error naming the file. Files are written atomically. Each entry records the block size; a fetched block without a size is not written.
+
+`-offline` reads every block from the cache only: no cookie, no RPC and no Core verification. It cannot be combined with `-refresh`.
+
+### Client profiles
+
+```bash
+go run . -offline -start 903168 -end 929375 \
+  -generate-profiles results/profiles.json -profiles-manifest results/profiles-manifest.csv
+```
+
+This generates the 75 query sets of thesis Section 6.4 (15 profiles, 5 seeds each) from the cache, with base seed `-profile-seed` (default 20261112). It works only with `-offline` and on its own.
+
+### Two-level evaluation
+
+```bash
+go run . -offline -start 903168 -end 929375 -group-size 256 \
+  -group-params 19:784931,21:3139724,23:12558895 \
+  -query-sets results/profiles.json -results-csv results.csv \
+  -timing-warmup 1 -timing-repeats 5 \
+  -run-manifest run.json -core-version v31.1.0
+```
+
+`-query-sets` reads a JSON array of `{"name", "elements"}` sets and runs the two-level lookup. `-results-csv` writes one row per set and parameter pair with the thesis cost quantities. `-group-params` evaluates several P:M pairs in one pass (N>1 only, not with `-group-p`/`-group-m`). `-timing-warmup` and `-timing-repeats` repeat construction and queries per group and report medians. `-run-manifest` records the commit, versions, hardware and arguments; it needs `-core-version` and refuses a binary built from a modified tree unless `-allow-dirty` is given. These options need `-query-sets`.
+
+### Full experiments and analysis
+
+```bash
+scripts/run-experiments.sh /path/outside/the/repo
+python3 scripts/analyze-results.py
+```
+
+`run-experiments.sh` requires committed code, builds the binary in the given directory outside the repository, refuses to overwrite existing outputs, and runs one offline pass over blocks 903168–929375 for each N in 1, 4, 16, 64, 256, 1024 and 2016, with all query sets in `results/profiles.json`, the three parameter pairs for N>1, one warm-up and five timed repetitions, under `/usr/bin/time -v`. Outputs go to `results/exp/`.
+
+`analyze-results.py` reads `results/` and writes the thesis tables (`tables/ch7-*.tex`), figure data (`figures/data/ch7-*.dat`) and value macros (`tables/ch7-macros.tex`) into `../bitcoin-thesis` (override with `--results` and `--thesis`). It refuses to write anything unless the data pass its consistency checks, and the same inputs give byte-identical outputs.
 
 ## Verification
 
@@ -108,26 +153,15 @@ go test ./...
 go run . -start 170 -end 175 -group-size 1
 ```
 
-N=1 filters were verified byte-for-byte against Bitcoin Core 31.1.0 for mainnet blocks 170 through 175, comparing serialized filter bytes rather than headers. The published BIP158 vector expecting 019dfca8 also passes.
+N=1 filters were verified byte-for-byte against Bitcoin Core 31.1.0, comparing serialized filter bytes rather than headers, for mainnet blocks 170–175, 800000–800099, and all 26,208 blocks of the experimental interval 903168–929375. The published BIP158 vector expecting 019dfca8 also passes.
 
-Tests cover element selection, deduplication, key byte order, experimental key validation, deterministic construction, and queries. Query verification covers known included scripts, known nonmembers, multiple queries, N=1, N>1, and partial groups. No standard Core comparison exists for our experimental N>1 filters.
-
-These are correctness checks, not measured evidence of lower light-client costs.
+Tests cover element selection, deduplication, key byte order, experimental key validation, deterministic construction, the cache, streaming groups, queries, the two-level lookup and its metrics, the multi-parameter and timing logic, the run manifest, and the profile generator. No standard Core comparison exists for our experimental N>1 filters; during the experiments they are checked against ground truth instead.
 
 ## Current Status
 
-Extraction, a per-block local cache, grouping, standard/experimental GCS construction, and single/multiple raw-script queries are implemented. Extracted blocks are cached as `block-N.json.gz` under data/extracted/ by default and ignored by Git; filters remain in memory.
+Extraction, the local cache and offline mode, streaming grouping, standard and experimental GCS construction, two-level querying with ground-truth classification, the profile generator, the experiment script and the analysis script are implemented. The Chapter 6 experiments have been run, and their results are reported in the thesis.
 
-Limitations include fixed local mainnet RPC/cookie paths, fixed CLI filter parameters, full-range memory retention, reliance on Core's retained block/undo data, and no missing-prevout fallback or automatic reorg handling.
-
-No mini-Neutrino, hierarchical retrieval, match-triggered block downloading, or performance evaluation is implemented. No 3-6-month experiment is complete; cost reductions and privacy improvements remain unproven.
-
-## Next Steps
-
-1. Establish a measured N=1 baseline and a reproducible cost model.
-2. Implement two-level filtering and define lower-level retrieval behavior.
-3. Verify dataset availability and evaluate approximately 3-6 months of blocks.
-4. Compare bandwidth, query costs, false positives, storage, and privacy trade-offs.
+Limitations include fixed local mainnet RPC/cookie paths, reliance on Core's retained block and undo data, no missing-prevout fallback, and no reorganization handling beyond the per-height hash check. Communication cost is computed from filter and block sizes; no BIP157 messages are exchanged. Memory use grows with N, because one whole group is held at a time.
 
 ## AI-Assisted Development
 
