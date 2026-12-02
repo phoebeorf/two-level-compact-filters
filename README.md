@@ -21,6 +21,17 @@ exact block contents, and computes the cost quantities used in the thesis.
 Implementation details are in Chapter 5 of the thesis and the experimental
 setup in Chapter 6.
 
+## Results
+
+On 26,208 mainnet blocks (heights 903,168–929,375) with 75 synthetic query sets:
+
+- Best overall: N = 256 with the standard P = 19, 24.9% lower modelled communication cost than per-block BIP158 filters.
+- The best group size falls as wallet activity grows: 59.3% lower for wallets without activity (N = 2016), 5.0% for the most active (N = 16).
+- With activity dispersed over the interval, N = 2016 costs more than the baseline.
+- Larger group-filter parameters (P = 21, 23) never reduced the total cost.
+
+Communication is modelled from filter and block sizes; see the thesis for the full results and limitations.
+
 ## Development Approach
 
 To make the problem manageable, I broke it down into nine milestones and worked through them incrementally. My goal was to validate each layer before moving to the next one, especially where Bitcoin-specific behavior or BIP158 compatibility could easily be implemented incorrectly.
@@ -78,6 +89,7 @@ With query sets, each group filter is queried with a whole set at once; a positi
 
 ## Design Decisions
 
+- Combined queries avoid btcutil's `HashMatchAny`, which indexes filter values by their low 32 bits and can add false matches when N·M exceeds 2^32; `ZipMatchAny` is called instead.
 - `scriptPubKey` is the internal filter representation.
 - Inputs use previous-output `scriptPubKey` values.
 - Coinbase inputs add no previous-output element.
